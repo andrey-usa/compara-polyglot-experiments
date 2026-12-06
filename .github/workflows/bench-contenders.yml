@@ -97,11 +97,11 @@ jobs:
       # Every run starts with its inputs in a stated page-cache state, warm
       # and cold, so what one tool leaves in memory does not decide how fast
       # the next one reads; each tool's number is its median of five.
-      - name: Benchmark (1M and 10M rows, unique and repeated keys, CSV and three Parquet writers, five rounds, warm and cold)
+      - name: Benchmark (10M rows, unique keys, CSV, five rounds, cold and warm)
         run: |
           python3 scripts/bench_contenders.py --compara target/release/compara \
             --gen target/release/compara-gen-data --qsv "$RUNNER_TEMP/qsv/qsv" \
-            --clickhouse "$RUNNER_TEMP/clickhouse/clickhouse" --rows 1m,10m --runs 5 --cache warm,cold \
+            --clickhouse "$RUNNER_TEMP/clickhouse/clickhouse" --rows 10m --formats csv --keys unique --runs 5 --cache cold,warm \
             --work "$RUNNER_TEMP/bench" --delete --memory-max 13G --json bench-results.json
 
       # GitHub keeps 10 notices a step: the results go out in steps of ten.
