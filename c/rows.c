@@ -120,12 +120,20 @@ INLINE V quads(const u8 *a, const u8 *c, const u8 *b, const u8 *d) {
 #define DWORDS(a, b, i) _mm256_castps_si256(_mm256_shuffle_ps(_mm256_castsi256_ps(a), _mm256_castsi256_ps(b), i))
 #define AT(i) (((i) & 1) * 4 + ((i) >> 1)) // where lane i stands in the vectors: 0 2 4 6 1 3 5 7
 
+// Another place for a key whose first 16 bytes many names share: from all of its bytes.
+static u32 elsewhere(V k) {
+  u8 b[32];
+  _mm256_storeu_si256((V *)b, k);
+  u64 h = 0;
+  for (int i = 0; i < 32; i += 8) h = (h ^ word(b + i)) * 0x9E3779B97F4A7C15, h ^= h >> 32;
+  return h;
+}
 // The offset of the slot of this key; a new key gets one.
 APART u32 find(Table *t, V k) {
   X q = _mm256_castsi256_si128(k);
   u64 w = _mm_cvtsi128_si64(q) ^ _mm_extract_epi64(q, 1);
   u32 mask = ((1u << t->bits) - 1) << 6, h = ((u32)w ^ (u32)(w >> 32) << 5) * MUL >> (26 - t->bits) & mask;
-  for (;; h = (h + 64) & mask) {
+  for (int tries = 1;; h = tries++ == 8 ? elsewhere(k) & mask : (h + 64) & mask) {
     Slot *s = (Slot *)(t->base + h);
     V key = _mm256_load_si256((V *)s->key);
     if (same(key, k)) return h;
@@ -428,12 +436,10 @@ static int java_order(const void *a, const void *b) {
     if (x->name[i] != y->name[i]) return rank(x->name[i]) - rank(y->name[i]);
   return (int)x->len - (int)y->len;
 }
-// Half up, as the Java baseline; in steps, so that no fused multiply-add changes a tie.
-static double mean(const Total *t) {
-  double x = t->sum / 10.0 / t->n;
-  x *= 10.0;
-  x += 0.5;
-  return __builtin_floor(x) / 10.0;
+// In tenths, half up, exactly.
+static i64 mean(const Total *t) {
+  i64 a = 2 * t->sum + t->n, b = 2 * t->n;
+  return a / b - (a % b < 0);
 }
 
 int main(int argc, char **argv) {
@@ -470,7 +476,7 @@ int main(int argc, char **argv) {
   }
   char *out = malloc(m * 140ull + 16), *w = out;
   *w++ = '{';
-  for (u32 i = 0; i < m; i++) w += sprintf(w, "%s%.*s=%.1f/%.1f/%.1f", i ? ", " : "", rows[i].len, rows[i].name, rows[i].t.min / 10.0, mean(&rows[i].t), rows[i].t.max / 10.0);
+  for (u32 i = 0; i < m; i++) w += sprintf(w, "%s%.*s=%.1f/%.1f/%.1f", i ? ", " : "", rows[i].len, rows[i].name, rows[i].t.min / 10.0, mean(&rows[i].t) / 10.0, rows[i].t.max / 10.0);
   w += sprintf(w, "}\n");
   for (char *q = out; q < w;) {
     ssize_t k = write(1, q, w - q);

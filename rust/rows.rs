@@ -154,6 +154,16 @@ unsafe fn dwords<const I: i32>(a: __m256i, b: __m256i) -> __m256i {
 unsafe fn word(p: *const u8) -> u64 {
     (p as *const u64).read_unaligned()
 }
+/// Another place for a key whose first 16 bytes many names share: from all of its bytes.
+fn elsewhere(k: __m256i) -> u32 {
+    let words: [u64; 4] = unsafe { std::mem::transmute(k) };
+    let mut h = 0;
+    for w in words {
+        h = (h ^ w).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        h ^= h >> 32;
+    }
+    h as u32
+}
 /// Where lane i stands in the vectors: 0 2 4 6 1 3 5 7.
 const fn at(i: usize) -> usize {
     (i & 1) * 4 + (i >> 1)
@@ -189,6 +199,7 @@ impl Table {
         let q = _mm256_castsi256_si128(k);
         let w = (_mm_cvtsi128_si64(q) ^ _mm_extract_epi64::<1>(q)) as u64;
         let mask = ((1u32 << self.bits) - 1) << 6;
+        let mut tries = 1;
         let mut h = (w as u32 ^ ((w >> 32) as u32) << 5).wrapping_mul(MUL) >> (26 - self.bits) & mask;
         loop {
             let s = self.slot(h);
@@ -204,7 +215,8 @@ impl Table {
                 self.totals.push(Total { n: 0, sum: 0, min: 9999, max: -9999 });
                 return h;
             }
-            h = (h + 64) & mask;
+            h = if tries == 8 { elsewhere(k) } else { h + 64 } & mask;
+            tries += 1;
         }
     }
     #[inline(never)]
@@ -615,8 +627,8 @@ fn main() {
     for (i, (name, t)) in all.iter().enumerate() {
         out.extend_from_slice(if i > 0 { b", " } else { b"" });
         out.extend_from_slice(name);
-        let mean = (t.sum as f64 / 10.0 / t.n as f64 * 10.0 + 0.5).floor() / 10.0; // half up, as the Java baseline
-        write!(out, "={:.1}/{:.1}/{:.1}", t.min as f64 / 10.0, mean, t.max as f64 / 10.0).unwrap();
+        let mean = (2 * t.sum + t.n as i64).div_euclid(2 * t.n as i64); // in tenths, half up, exactly
+        write!(out, "={:.1}/{:.1}/{:.1}", t.min as f64 / 10.0, mean as f64 / 10.0, t.max as f64 / 10.0).unwrap();
     }
     out.extend_from_slice(b"}\n");
     std::io::stdout().write_all(&out).expect("write");
