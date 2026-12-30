@@ -6,6 +6,18 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <sys/mman.h>
+#ifndef SLOTS
+#define SLOTS (1<<17)
+#endif
+#ifndef FIND
+#define FIND 0
+#endif
+#ifndef SZ
+#define SZ 1000000
+#define STAG 520
+#endif
+
 typedef __m256i V; typedef uint8_t u8; typedef uint64_t u64; typedef uint32_t u32;
 static const u8 MASK[64] __attribute__((aligned(64))) = {[26 ... 63] = 0xff};
 static inline V ld(const void*p){return _mm256_loadu_si256(p);}
@@ -14,13 +26,17 @@ static u8*data; static u64 n; static int T; static pthread_barrier_t bar; static
 #define SHUF(a, b, i) _mm256_castps_si256(_mm256_shuffle_ps(_mm256_castsi256_ps(a), _mm256_castsi256_ps(b), i))
 #define SINK(v) __asm__("" :: "x"(v))
 #define N 8
-static void*work(void*arg){ long id=(long)arg; u8*b=(u8*)aligned_alloc(4096,n+8192)+4096; memcpy(b-64,data-64,n+64+512); best[id]=9; const u8*p[N]; const V semi=_mm256_set1_epi8(';'); u64 sum=0;
+static void*work(void*arg){ long id=(long)arg; u8*b=(u8*)aligned_alloc(4096,n+8192)+4096; memcpy(b-64,data-64,n+64+512); best[id]=9; const u8*p[N]; const V semi=_mm256_set1_epi8(';'); u64 sum=0; u8*tab=mmap(0,(64ul<<17)+(2<<20),3,MAP_PRIVATE|MAP_ANONYMOUS,-1,0); tab=(u8*)(((u64)tab+(2<<20)-1)&-(2ul<<20)); madvise(tab,64ul<<17,MADV_HUGEPAGE); memset(tab,1,64ul<<17);
  for(int r=0;r<60;r++){ for(int i=0;i<N;i++){p[i]=b+(n/N+STAG)*i; if(i)p[i]=(u8*)memchr(p[i],'\n',200)+1;} int K=n/N/19; pthread_barrier_wait(&bar); double t=now();
   for(int k=0;k<K;k++){ V kk[N]; u64 adv[8] __attribute__((aligned(32)));
 #pragma clang loop unroll(full)
    for(int i=0;i<N;i++){
 #if FIND==0
-     u64 z=_tzcnt_u32(_mm256_movemask_epi8(_mm256_cmpeq_epi8(semi,ld(p[i])))); 
+     u32 g=_mm256_movemask_epi8(_mm256_cmpeq_epi8(semi,ld(p[i])));
+#if TESTG
+     if(__builtin_expect(!g,0)){sum++;g=1;}
+#endif
+     u64 z=_tzcnt_u32(g);
 #elif FIND==1
      u64 z=_tzcnt_u32(_mm_movemask_epi8(_mm_cmpeq_epi8(_mm256_castsi256_si128(semi),_mm_loadu_si128((void*)p[i])))|0x10000);
 #elif FIND==2 /* scalar, two words */
@@ -50,7 +66,32 @@ static void*work(void*arg){ long id=(long)arg; u8*b=(u8*)aligned_alloc(4096,n+81
    x=_mm256_madd_epi16(_mm256_maddubs_epi16(x,_mm256_set1_epi32(0x01000a64)),_mm256_set1_epi16(1));
    x=_mm256_add_epi32(_mm256_sub_epi32(_mm256_xor_si256(x,ng),ng),_mm256_set1_epi32(1000)); SINK(x);
 #endif
-#if STAGE==4 /* the advance comes from the vectors */
+#if STAGE>=5
+   u32 off[8] __attribute__((aligned(32))); { V lo=SHUF(n1,n2,0x88),hi=SHUF(n1,n2,0xdd); V h=_mm256_xor_si256(_mm256_xor_si256(hi,_mm256_and_si256(lw,_mm256_set1_epi32(0xffff))),_mm256_slli_epi32(lo,5));
+    h=_mm256_and_si256(_mm256_srli_epi32(_mm256_mullo_epi32(h,_mm256_set1_epi32(0x9E3779B1u)),9),_mm256_set1_epi32((SLOTS-1)<<6)); _mm256_store_si256((V*)off,h); __asm__("":"+m"(off)); }
+#if STAGE==5
+   for(int i=0;i<N;i++){ u32 q=off[i]; __asm__(""::"r"(q)); }
+#endif
+#endif
+#define KEY(o) _mm256_load_si256((V*)(tab+(o)))
+#if STAGE>=6
+   { V d=_mm256_setzero_si256();
+#pragma clang loop unroll(full)
+     for(int i=0;i<N;i++) d=_mm256_or_si256(d,_mm256_xor_si256(kk[i],KEY(off[(i&1)*4+(i>>2)*2+((i>>1)&1)]))); 
+#if STAGE==8
+     if(__builtin_expect(_mm256_testz_si256(d,d),0)) sum++; 
+#else
+     SINK(d);
+#endif
+   }
+#endif
+#if STAGE>=7
+   { V inc=_mm256_set1_epi32(16),mx=_mm256_sub_epi32(zero,x),s1=_mm256_unpacklo_epi32(x,inc),s2=_mm256_unpackhi_epi32(x,inc),m1=_mm256_unpacklo_epi32(x,mx),m2=_mm256_unpackhi_epi32(x,mx);
+#define PAIR(z, oa, ob) { V v = z; __m128i *pa = (__m128i *)(tab + 32 + (oa)), *pb = (__m128i *)(tab + 48 + (ob)); V old = _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_load_si128(pa)), _mm_load_si128(pb), 1); \
+    V nw = _mm256_blend_epi32(_mm256_add_epi64(old, v), _mm256_min_epi32(old, v), 0xcc); _mm_store_si128(pa, _mm256_castsi256_si128(nw)); _mm_store_si128(pb, _mm256_extracti128_si256(nw, 1)); }
+    PAIR(_mm256_unpacklo_epi64(s1,m1),off[0],off[4]) PAIR(_mm256_unpackhi_epi64(s1,m1),off[1],off[5]) PAIR(_mm256_unpacklo_epi64(s2,m2),off[2],off[6]) PAIR(_mm256_unpackhi_epi64(s2,m2),off[3],off[7]) }
+#endif
+#if VADV /* the advance comes from the vectors */
    _mm256_store_si256((V*)adv,_mm256_unpacklo_epi32(len,zero)); _mm256_store_si256((V*)(adv+4),_mm256_unpackhi_epi32(len,zero)); __asm__("":"+m"(adv));
    p[0]+=adv[0];p[2]+=adv[1];p[1]+=adv[2];p[3]+=adv[3];p[4]+=adv[4];p[6]+=adv[5];p[5]+=adv[6];p[7]+=adv[7];
 #else
