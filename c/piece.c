@@ -26,7 +26,7 @@ static u8*data; static u64 n; static int T; static pthread_barrier_t bar; static
 #define SHUF(a, b, i) _mm256_castps_si256(_mm256_shuffle_ps(_mm256_castsi256_ps(a), _mm256_castsi256_ps(b), i))
 #define SINK(v) __asm__("" :: "x"(v))
 #define N 8
-static void*work(void*arg){ long id=(long)arg; u8*b=(u8*)aligned_alloc(4096,n+8192)+4096; memcpy(b-64,data-64,n+64+512); best[id]=9; const u8*p[N]; const V semi=_mm256_set1_epi8(';'); u64 sum=0; u8*tab=mmap(0,(64ul<<17)+(2<<20),3,MAP_PRIVATE|MAP_ANONYMOUS,-1,0); tab=(u8*)(((u64)tab+(2<<20)-1)&-(2ul<<20)); madvise(tab,64ul<<17,MADV_HUGEPAGE); memset(tab,1,64ul<<17);
+static void*work(void*arg){ long id=(long)arg; u8*b=(u8*)aligned_alloc(4096,n+8192)+4096; memcpy(b-64,data-64,n+64+512); best[id]=9; const u8*p[N]; const V semi=_mm256_set1_epi8(';'); u64 sum=0; u8*tab=mmap(0,(64ul<<17)+(2<<20),3,MAP_PRIVATE|MAP_ANONYMOUS,-1,0); tab=(u8*)(((u64)tab+(2<<20)-1)&-(2ul<<20)); madvise(tab,64ul<<17,MADV_HUGEPAGE); memset(tab,1,64ul<<17); unsigned short disp[1024]; for(int i=0;i<1024;i++)disp[i]=i*40503u>>3; for(int i=0;i<1<<17;i++){((short*)(tab+32*i))[14]=0;((short*)(tab+32*i))[15]=2000;}
  for(int r=0;r<60;r++){ for(int i=0;i<N;i++){p[i]=b+(n/N+STAG)*i; if(i)p[i]=(u8*)memchr(p[i],'\n',200)+1;} int K=n/N/19; pthread_barrier_wait(&bar); double t=now();
   for(int k=0;k<K;k++){ V kk[N]; u64 adv[8] __attribute__((aligned(32)));
 #pragma clang loop unroll(full)
@@ -90,6 +90,27 @@ static void*work(void*arg){ long id=(long)arg; u8*b=(u8*)aligned_alloc(4096,n+81
 #define PAIR(z, oa, ob) { V v = z; __m128i *pa = (__m128i *)(tab + 32 + (oa)), *pb = (__m128i *)(tab + 48 + (ob)); V old = _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_load_si128(pa)), _mm_load_si128(pb), 1); \
     V nw = _mm256_blend_epi32(_mm256_add_epi64(old, v), _mm256_min_epi32(old, v), 0xcc); _mm_store_si128(pa, _mm256_castsi256_si128(nw)); _mm_store_si128(pb, _mm256_extracti128_si256(nw, 1)); }
     PAIR(_mm256_unpacklo_epi64(s1,m1),off[0],off[4]) PAIR(_mm256_unpackhi_epi64(s1,m1),off[1],off[5]) PAIR(_mm256_unpacklo_epi64(s2,m2),off[2],off[6]) PAIR(_mm256_unpackhi_epi64(s2,m2),off[3],off[7]) }
+#endif
+#if DENSE /* 32-byte entries, close together: sum and count 8, name 19, lowest and highest 4 */
+#define E(i) ((i&1)*4+(i>>2)*2+((i>>1)&1))
+   { u32 idx[8]; V d=_mm256_setzero_si256(); u32 w[8] __attribute__((aligned(32))); _mm256_store_si256((V*)w,x); __asm__("":"+m"(w));
+#pragma clang loop unroll(full)
+     for(int i=0;i<N;i++){ u32 h=off[i]; idx[i]=((h>>6)+disp[h>>15])&(DENSE-1); idx[i]<<=5; }
+#pragma clang loop unroll(full)
+     for(int i=0;i<N;i++) d=_mm256_or_si256(d,_mm256_xor_si256(kk[i],_mm256_load_si256((V*)(tab+idx[E(i)])))); 
+     SINK(d);
+#if MM==1
+     V o1=_mm256_inserti128_si256(_mm256_castsi128_si256(_mm_insert_epi32(_mm_insert_epi32(_mm_insert_epi32(_mm_loadu_si32(tab+28+idx[0]),*(int*)(tab+28+idx[1]),1),*(int*)(tab+28+idx[2]),2),*(int*)(tab+28+idx[3]),3)),
+        _mm_insert_epi32(_mm_insert_epi32(_mm_insert_epi32(_mm_loadu_si32(tab+28+idx[4]),*(int*)(tab+28+idx[5]),1),*(int*)(tab+28+idx[6]),2),*(int*)(tab+28+idx[7]),3),1);
+     V nn=_mm256_or_si256(_mm256_and_si256(x,_mm256_set1_epi32(0xffff)),_mm256_slli_epi32(_mm256_sub_epi32(_mm256_setzero_si256(),x),16)); V bad=_mm256_cmpgt_epi16(o1,nn);
+     if(__builtin_expect(!_mm256_testz_si256(bad,bad),0)) sum++;
+#pragma clang loop unroll(full)
+     for(int i=0;i<N;i++) *(u64*)(tab+idx[i])+=w[i]|1ull<<36;
+#else
+#pragma clang loop unroll(full)
+     for(int i=0;i<N;i++){ u64 q=w[i]; u8*e=tab+idx[i]; *(u64*)e+=q|1ull<<36; if(__builtin_expect((short)q<*(short*)(e+28),0))*(short*)(e+28)=q; if(__builtin_expect((short)q>*(short*)(e+30),0))*(short*)(e+30)=q; }
+#endif
+   }
 #endif
 #if VADV /* the advance comes from the vectors */
    _mm256_store_si256((V*)adv,_mm256_unpacklo_epi32(len,zero)); _mm256_store_si256((V*)(adv+4),_mm256_unpackhi_epi32(len,zero)); __asm__("":"+m"(adv));
