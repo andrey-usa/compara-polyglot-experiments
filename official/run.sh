@@ -19,8 +19,8 @@ say() { echo; echo "=== $*"; }
 
 say "Machine"
 # As on the evaluation machine. A virtual machine doesn't let us; evaluate.sh then warns.
-echo off > /sys/devices/system/cpu/smt/control 2>/dev/null || true
-echo 0 > /sys/devices/system/cpu/cpufreq/boost 2>/dev/null || true
+{ echo off > /sys/devices/system/cpu/smt/control; } 2>/dev/null || true
+{ echo 0 > /sys/devices/system/cpu/cpufreq/boost; } 2>/dev/null || true
 sysctl -qw vm.swappiness=10 || true
 {
   lscpu | grep -E '^(Model name|CPU\(s\)|Thread|Core|Socket|NUMA|L2|L3|CPU max|BogoMIPS|Hypervisor)' || true
@@ -82,7 +82,10 @@ evaluate() { # script name programs...
   local s=$1 n=$2; shift 2
   say "$n: $s $*"
   "./$s" "$@" 2>&1 | tee "$OUT/$n.log" | sed -n '/Summary/,$p;/FAIL/p;/WARNING/p'
-  mkdir -p "$OUT/$n"; mv ./*-20*.out "$OUT/$n/"
+  mkdir -p "$OUT/$n"
+  if ! mv ./*-20*.out "$OUT/$n/" 2>/dev/null || grep -q 'FAILURE' "$OUT/$n.log"; then
+    echo "--- a program failed, the whole log:"; cat "$OUT/$n.log"
+  fi
 }
 if [ -f "$OUT/done" ]; then echo "already evaluated"; exit; fi
 evaluate evaluate.sh 1b-first "${JAVA[@]}" "${OTHER[@]}"
