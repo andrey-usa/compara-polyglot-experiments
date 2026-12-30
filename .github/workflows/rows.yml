@@ -1,0 +1,93 @@
+name: rows
+
+# Variants of one small C program beside two public ones. Every shard is a machine of
+# its own: it builds, makes its data and measures everything itself, so numbers are
+# only compared inside a shard. Shards that do not get the CPU in $WANT stop at once.
+
+on:
+  push:
+    branches: ["experiment-*"]
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  sweep:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
+    env:
+      WANT: EPYC 7763
+      ROUNDS: 9
+      BLOOD_THREADS: 4
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Machine
+        id: hw
+        run: |
+          cpu=$(lscpu | sed -n 's/^Model name: *//p' | head -1)
+          echo "cpu=$cpu" >> "$GITHUB_OUTPUT"
+          if [[ "$cpu" == *"$WANT"* ]]; then echo "go=1" >> "$GITHUB_OUTPUT"; fi
+          lscpu | grep -E '^(Model name|CPU\(s\)|Thread|L1d|L2|L3)'; uname -r; free -m | sed -n 2p; findmnt -no FSTYPE,OPTIONS /
+          cat /sys/kernel/mm/transparent_hugepage/{enabled,defrag}
+
+      - name: Data and builds
+        if: steps.hw.outputs.go
+        run: |
+          rustup toolchain install stable --profile minimal > /dev/null 2>&1; rustup default stable
+          git clone -q --depth 1 --filter=blob:none --sparse https://github.com/gunnarmorling/1brc gen
+          (cd gen && git sparse-checkout set --no-cone --skip-checks \
+            src/main/java/dev/morling/onebrc/CreateMeasurements.java \
+            src/main/java/dev/morling/onebrc/CreateMeasurements3.java data/weather_stations.csv)
+          mkdir -p classes d413/data d10k/data
+          cp gen/data/weather_stations.csv d10k/data/
+          "$JAVA_HOME_21_X64/bin/javac" -d classes gen/src/main/java/dev/morling/onebrc/CreateMeasurements*.java
+          J="$JAVA_HOME_21_X64/bin/java -cp $PWD/classes"
+          (cd d413 && $J dev.morling.onebrc.CreateMeasurements 200000000 | tail -1) &
+          (cd d10k && $J dev.morling.onebrc.CreateMeasurements3 100000000 | tail -1 && mv measurements3.txt measurements.txt) &
+          bench/build.sh src bin 2>&1 | tee build.txt
+          wait
+          ls -la d413 d10k
+
+      - name: The scan alone
+        if: steps.hw.outputs.go
+        run: |
+          bench/compute.sh d413/measurements.txt 200000000 < bench/compute.txt | tee compute.txt
+          echo "10,000 stations"; bench/compute.sh d10k/measurements.txt 100000000 < bench/compute.txt | tee computeb.txt
+
+      - name: 200M rows, 413 stations, page cache
+        if: steps.hw.outputs.go
+        run: |
+          cat d413/measurements.txt > /dev/null
+          python3 bench/sweep.py bench/full.txt d413/measurements.txt "$ROUNDS" bin/austindonisan {} 4 | tee a.txt
+
+      - name: 200M rows, 413 stations, tmpfs with huge pages
+        if: steps.hw.outputs.go
+        run: |
+          mkdir -p ram && sudo mount -t tmpfs -o size=3g,huge=always tmpfs ram && sudo chown "$USER" ram
+          cp d413/measurements.txt ram/
+          python3 bench/sweep.py bench/full.txt ram/measurements.txt "$ROUNDS" bin/austindonisan {} 4 | tee c.txt
+          sudo umount ram
+
+      - name: 100M rows, 10,000 stations, page cache
+        if: steps.hw.outputs.go
+        run: |
+          rm -f d413/measurements.txt
+          cat d10k/measurements.txt > /dev/null
+          python3 bench/sweep.py bench/full.txt d10k/measurements.txt "$ROUNDS" bin/austindonisan {} 4 | tee b.txt
+
+      - uses: actions/upload-artifact@v7
+        if: always() && steps.hw.outputs.go
+        with:
+          name: rows-${{ matrix.shard }}
+          path: "*.txt"

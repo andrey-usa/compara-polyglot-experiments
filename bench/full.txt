@@ -1,0 +1,14 @@
+blood | =bin/blood-official | {}
+g1 | c/rows.c | -DG=1
+g2 | c/rows.c | -DG=2
+g1f | c/rows.c | -DG=1 -DFORK=1
+g1b14 | c/rows.c | -DG=1 -DBITS=14
+g1b15 | c/rows.c | -DG=1 -DBITS=15
+g1p192 | c/rows.c | -DG=1 -DPF=192
+g1p384 | c/rows.c | -DG=1 -DPF=384
+m4 | c/rows.c | -DG=1 -DMODE=4
+m4w32 | c/rows.c | -DG=1 -DMODE=4 -DWIN=33554432
+m3 | c/rows.c | -DG=1 -DMODE=3 -DWIN=4194304
+rd256k | c/rows.c | -DG=1 -DMODE=1 -DWIN=262144 -DSEG=8192
+rd1m | c/rows.c | -DG=1 -DMODE=1 -DWIN=1048576 -DSEG=32768
+first1 | c/first.c | -DG=1
