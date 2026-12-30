@@ -1,0 +1,124 @@
+name: rows
+
+# Two small programs, one in C and one in Rust, beside the fastest public ones. Every
+# shard is a machine of its own: it builds, generates its data and measures everything
+# itself, so numbers are only compared inside a shard. Runners differ: shards 1-6 measure
+# whatever they get, the others go on only on the CPU in $WANT and stop at once elsewhere.
+
+on:
+  push:
+    branches: ["experiment-*"]
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash  # with pipefail, so a crash is not hidden behind tee
+
+jobs:
+  final:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]
+    env:
+      ROUNDS: 15
+      WANT: EPYC 7763
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Machine
+        id: hw
+        run: |
+          cpu=$(lscpu | sed -n 's/^Model name: *//p' | head -1)
+          echo "cpu=$cpu" >> "$GITHUB_OUTPUT"
+          if [ ${{ matrix.shard }} -le 6 ] || [[ "$cpu" == *"$WANT"* ]]; then echo "go=1" >> "$GITHUB_OUTPUT"; fi
+          {
+            echo "$cpu"
+            lscpu | grep -E '^(CPU\(s\)|Thread|L2|L3)'
+            free -m | sed -n 2p; uname -r; df -h / | tail -1
+            echo "avx512: $(grep -c avx512f /proc/cpuinfo) thp: $(cat /sys/kernel/mm/transparent_hugepage/enabled) shmem: $(cat /sys/kernel/mm/transparent_hugepage/shmem_enabled)"
+          } | tee machine.txt
+          python3 -c 'print("::notice title=machine::" + open("machine.txt").read().replace("%", "%25").replace("\n", "%0A"))'
+
+      - name: Toolchains
+        if: steps.hw.outputs.go
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+
+      - name: Data and builds
+        if: steps.hw.outputs.go
+        run: |
+          git clone -q --depth 1 --filter=blob:none --sparse https://github.com/gunnarmorling/1brc gen
+          (cd gen && git sparse-checkout set --no-cone --skip-checks \
+            src/main/java/dev/morling/onebrc/CreateMeasurements.java \
+            src/main/java/dev/morling/onebrc/CreateMeasurements3.java data/weather_stations.csv)
+          mkdir -p classes d413/data d10k/data
+          cp gen/data/weather_stations.csv d10k/data/
+          "$JAVA_HOME_21_X64/bin/javac" -d classes gen/src/main/java/dev/morling/onebrc/CreateMeasurements*.java
+          J="$JAVA_HOME_21_X64/bin/java -cp $PWD/classes"
+          (cd d413 && $J dev.morling.onebrc.CreateMeasurements 200000000 | tail -1) &
+          (cd d10k && $J dev.morling.onebrc.CreateMeasurements3 100000000 | tail -1 && mv measurements3.txt measurements.txt) &
+          bench/build.sh src bin 2>&1 | tee build.txt
+          wait
+          ln -s ../measurements.txt d413/data/measurements.txt
+          ln -s ../measurements.txt d10k/data/measurements.txt
+          ls -la d413 d10k
+          python3 -c 'print("::notice title=builds::" + open("build.txt").read()[:3000].replace("%", "%25").replace("\n", "%0A"))'
+
+      - name: 200M rows, 413 stations, page cache
+        if: steps.hw.outputs.go
+        run: |
+          python3 bench/config.py bin "$(nproc)" > cfg.json
+          cat d413/measurements.txt > /dev/null
+          python3 bench/bench.py cfg.json d413/measurements.txt "$ROUNDS" a.json | tee a.txt
+          python3 bench/notice.py "A 413 stations 200M page cache | ${{ steps.hw.outputs.cpu }}" a.txt a.json
+
+      - name: 200M rows, 413 stations, tmpfs with huge pages
+        if: steps.hw.outputs.go
+        run: |
+          mkdir -p ram && sudo mount -t tmpfs -o size=3g,huge=always tmpfs ram && sudo chown "$USER" ram
+          mkdir ram/data && ln -s ../measurements.txt ram/data/measurements.txt
+          cp d413/measurements.txt ram/
+          python3 bench/bench.py cfg.json ram/measurements.txt "$ROUNDS" c.json | tee c.txt
+          grep -E "ShmemHugePages|ShmemPmdMapped" /proc/meminfo
+          python3 bench/notice.py "C 413 stations 200M tmpfs huge | ${{ steps.hw.outputs.cpu }}" c.txt c.json
+          sudo umount ram
+
+      - name: 100M rows, 413 other cities, page cache
+        if: steps.hw.outputs.go
+        run: |
+          for n in 1 2 3; do
+            mkdir -p c$n/data && ln -s ../measurements.txt c$n/data/measurements.txt
+            python3 bench/rename.py d413/measurements.txt gen/data/weather_stations.csv $n > c$n.map
+            (head -n 100000000 d413/measurements.txt || true) | LC_ALL=C awk -F';' 'NR==FNR{m[$1]=$2;next}{print m[$1] ";" $2}' c$n.map - > c$n/measurements.txt &
+          done; wait
+          for n in 1 2 3; do
+            wc -l c$n.map; cat c$n/measurements.txt > /dev/null
+            python3 bench/bench.py cfg.json c$n/measurements.txt 5 d$n.json | tee d$n.txt
+            python3 bench/notice.py "D$n 413 other cities 100M draw $n | ${{ steps.hw.outputs.cpu }}" d$n.txt d$n.json
+            rm c$n/measurements.txt
+          done
+
+      - name: 100M rows, 10,000 stations, page cache
+        if: steps.hw.outputs.go
+        run: |
+          rm -f d413/measurements.txt
+          cat d10k/measurements.txt > /dev/null
+          python3 bench/bench.py cfg.json d10k/measurements.txt "$ROUNDS" b.json | tee b.txt
+          python3 bench/notice.py "B 10000 stations 100M page cache | ${{ steps.hw.outputs.cpu }}" b.txt b.json
+
+      - uses: actions/upload-artifact@v7
+        if: always() && steps.hw.outputs.go
+        with:
+          name: rows-${{ matrix.shard }}
+          path: |
+            [abcd]*.json
+            [abcd]*.txt
+            machine.txt
