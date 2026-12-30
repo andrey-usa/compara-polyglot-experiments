@@ -34,13 +34,10 @@ typedef uint8_t u8; typedef uint32_t u32; typedef uint64_t u64; typedef int32_t 
 #ifndef CN
 #define CN (1 << 20)
 #endif
-#ifndef MUL
-#define MUL 0x9E3779B1u
-#endif
 #define SLOTS (1u << BITS)
 #define LBITS 14
 #define LSLOTS (1u << LBITS)
-#define SHORT 31                /* the longest name in the main table */
+#define KEEP 26                 /* name bytes in a loaded row: 26 name, ';', 5 of the temperature */
 #define SUMBITS 36
 #define BIAS 1000
 typedef struct { u64 sc; i32 min, neg; } Acc;
@@ -49,22 +46,23 @@ typedef struct { u8 pad[28]; u32 len; Acc a[2]; u8 name[128]; } Long;          /
 typedef struct { u64 cnt; i64 sum; i32 min, max; } Tot;
 typedef struct { u8 *base; Long *l; u32 n, nl; u32 *used; u32 *lused; Tot *tot, *ltot; const u8 *p[32], *e[32]; int budget; u32 done; const u8 *q[32]; } Tab;
 
-static const u8 FIRST[64] __attribute__((aligned(64))) = {[0 ... 31] = 0xff};  /* [FIRST + 32 - n] keeps the first n of 32 */
+static const u8 MASK[64] __attribute__((aligned(64))) = {[KEEP ... 63] = 0xff};  /* [MASK + n] keeps the last n of 26 */
+static const u8 CMP[32] __attribute__((aligned(32))) = {[0 ... KEEP] = 0xff};
 static atomic_ulong cursor; static u64 fsize; static int fd; static u8 *file; static int nthreads;
 
 INL V ld(const void *p) { return _mm256_loadu_si256(p); }
-/* the first eight bytes of the name */
-INL V hash8(V lo, V hi) {
-  V x = _mm256_xor_si256(lo, _mm256_slli_epi32(hi, 5));
-  return _mm256_and_si256(_mm256_srli_epi32(_mm256_mullo_epi32(x, _mm256_set1_epi32(MUL)), 32 - BITS - 6), _mm256_set1_epi32((SLOTS - 1) << 6));
+INL V hash8(V lo, V hi, V lw) { /* lo, hi: name bytes -10..-3; lw: the last two in its low half */
+  V x = _mm256_xor_si256(_mm256_xor_si256(hi, _mm256_and_si256(lw, _mm256_set1_epi32(0xffff))), _mm256_slli_epi32(lo, 5));
+  return _mm256_and_si256(_mm256_srli_epi32(_mm256_mullo_epi32(x, _mm256_set1_epi32(0x9E3779B1u)), 32 - BITS - 6), _mm256_set1_epi32((SLOTS - 1) << 6));
 }
-INL u32 hash1(V k) { u64 w = _mm_cvtsi128_si64(_mm256_castsi256_si128(k)); u32 x = ((u32)w ^ (u32)(w >> 32) << 5) * MUL; return x >> (32 - BITS - 6) & (SLOTS - 1) << 6; }
+INL u32 hash1(V k) { u32 w[8]; _mm256_storeu_si256((V *)w, k); u32 x = (w[5] ^ (w[6] & 0xffff) ^ w[4] << 5) * 0x9E3779B1u; return x >> (32 - BITS - 6) & (SLOTS - 1) << 6; }
 static const Acc EMPTY = {0, 0x7fffffff, 0x7fffffff};
-NOINL u32 find_short(Tab *T, V k) {
-  u32 h = hash1(k);
+COLD u32 find_short(Tab *T, V k) {
+  u32 h = hash1(k); V m = _mm256_load_si256((V *)CMP); k = _mm256_and_si256(k, m);
   for (;;) {
-    Slot *s = (Slot *)(T->base + h); V x = _mm256_xor_si256(_mm256_load_si256((V *)s->key), k); if (_mm256_testz_si256(x, x)) return h;
-    if (!s->key[0]) { _mm256_store_si256((V *)s->key, k); s->a[0] = s->a[1] = EMPTY; T->used[T->n] = h; T->tot[T->n++] = (Tot){0, 0, 9999, -9999}; return h; }
+    Slot *s = (Slot *)(T->base + h);
+    if (!s->key[KEEP]) { _mm256_store_si256((V *)s->key, k); s->a[0] = s->a[1] = EMPTY; T->used[T->n] = h; T->tot[T->n++] = (Tot){0, 0, 9999, -9999}; return h; }
+    V x = _mm256_xor_si256(_mm256_load_si256((V *)s->key), k); if (_mm256_testz_si256(x, x)) return h;
     h = (h + 64) & (SLOTS - 1) << 6;
   }
 }
@@ -86,13 +84,18 @@ INL u32 name_len(const u8 *p) {
   if (m) return _tzcnt_u64(m);
   m = (u32)_mm256_movemask_epi8(_mm256_cmpeq_epi8(ld(p + 64), semi)) | (u64)(u32)_mm256_movemask_epi8(_mm256_cmpeq_epi8(ld(p + 96), semi)) << 32; return 64 + _tzcnt_u64(m);
 }
-INL void upd(Tab *T, u32 off, i32 v) { Acc *a = (Acc *)(T->base + off + 32); a->sc += v | 1ull << SUMBITS; if (v < a->min) a->min = v; if (-v < a->neg) a->neg = -v; }
-INL const u8 *one_row(Tab *T, const u8 *p) {
-  u32 n = name_len(p), off = n <= SHORT ? find_short(T, _mm256_and_si256(ld(p), ld(FIRST + 32 - n))) : find_long(T, p, n);
-  p += n + 1; int neg = *p == '-'; p += neg; int v = *p++ - '0'; if (*p != '.') v = v * 10 + *p++ - '0'; v = v * 10 + p[1] - '0'; upd(T, off, BIAS + (neg ? -v : v)); return p + 3;
+INL V row_at(const u8 *semi) { return ld(semi - KEEP); }
+/* A row whose name is not where the hash says: a clash, a new name, or a name of 26 bytes and more. q: 32 bytes past its start or at its ';'. */
+NOINL const u8 *miss(Tab *T, const u8 *q, V k, u32 *off) {
+  if (_mm256_extract_epi8(k, 0) == 0) { *off = find_short(T, k); return q; }
+  V nl = _mm256_set1_epi8('\n'); u64 m = (u32)_mm256_movemask_epi8(_mm256_cmpeq_epi8(ld(q - 64), nl)) | (u64)(u32)_mm256_movemask_epi8(_mm256_cmpeq_epi8(ld(q - 32), nl)) << 32;
+  const u8 *p = q - _lzcnt_u64(m); u32 n = name_len(p); *off = find_long(T, p, n); T->budget -= 3; return p + n;
 }
-/* A bit for the ';' of the row at p and one for its end, if they are within 32 bytes. */
-INL u32 ends(V x) { const V t = _mm256_broadcastsi128_si256(_mm_setr_epi8(1, 0, 0, 0, 0, 0, 0, 0, 0, 0, '\n', ';', 0, 0, 0, 0)); return _mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_shuffle_epi8(t, x), x)); }
+INL void upd(Tab *T, u32 off, i32 v) { Acc *a = (Acc *)(T->base + off + 32); a->sc += v | 1ull << SUMBITS; if (v < a->min) a->min = v; if (-v < a->neg) a->neg = -v; }
+NOINL const u8 *one_row(Tab *T, const u8 *p) {
+  u32 n = name_len(p), off; if (n < KEEP) off = find_short(T, _mm256_and_si256(row_at(p + n), ld(MASK + n))); else off = find_long(T, p, n);
+  p += n + 1; int neg = *p == '-'; p += neg; int v = *p++ - '0'; if (*p != '.') v = v * 10 + *p++ - '0'; v = v * 10 + p[1] - '0'; p += 3; upd(T, off, BIAS + (neg ? -v : v)); return p;
+}
 #define R8(X) X(0) X(1) X(2) X(3) X(4) X(5) X(6) X(7)
 #define O _mm256_or_si256
 #define SHUF(a, b, i) _mm256_castps_si256(_mm256_shuffle_ps(_mm256_castsi256_ps(a), _mm256_castsi256_ps(b), i))
@@ -111,77 +114,74 @@ INL u32 ends(V x) { const V t = _mm256_broadcastsi128_si256(_mm_setr_epi8(1, 0, 
 #define og off[3]
 #define oh off[7]
 #define KEY(o) _mm256_load_si256((V *)(base + (o)))
-#ifndef ORDER
-#define ORDER 2
-#endif
 #define D(i, o) _mm256_xor_si256(k##i, KEY(o))
-//#define CROSS ab = _mm256_permute2x128_si256(k0, k1, 0x31), cd = _mm256_permute2x128_si256(k2, k3, 0x31), ef = _mm256_permute2x128_si256(k4, k5, 0x31), gh = _mm256_permute2x128_si256(k6, k7, 0x31)
-/* The row of this lane is longer than 32 bytes: do such rows here, one at a time, until a shorter one. A lane that runs out meanwhile gets a row that counts for nothing. */
+#define CROSS ab = _mm256_permute2x128_si256(k0, k1, 0x31), cd = _mm256_permute2x128_si256(k2, k3, 0x31), ef = _mm256_permute2x128_si256(k4, k5, 0x31), gh = _mm256_permute2x128_si256(k6, k7, 0x31)
+/* A lane stands at a name of 32 bytes or more: do such rows here, whole, until a shorter one. A lane that runs out meanwhile gets a row that counts for nothing. */
 static const u8 SPARE[192] __attribute__((aligned(64))) = "################################\n\1;0.0\n#################################################";
 NOINL const u8 *long_rows(Tab *T, const u8 *p, int i) {
-  const u8 *a = p; u32 m;
+  const u8 *a = p;
   do {
-    p = one_row(T, p); if (p >= T->e[i]) { T->budget = -(1 << 30); T->done |= 1u << i; T->q[i] = p; return SPARE + 33; }
-    m = ends(ld(p));
-  } while (!(m & (m - 1)));
+    u32 n = name_len(p), off = find_long(T, p, n); p += n + 1; int neg = *p == '-'; p += neg; int v = *p++ - '0'; if (*p != '.') v = v * 10 + *p++ - '0'; v = v * 10 + p[1] - '0'; p += 3; upd(T, off, BIAS + (neg ? -v : v));
+    if (p >= T->e[i]) { T->budget = -(1 << 30); T->done |= 1u << i; T->q[i] = p; return SPARE + 33; }
+  } while (!_mm256_movemask_epi8(_mm256_cmpeq_epi8(ld(p), _mm256_set1_epi8(';'))));
   T->budget -= (p - a + 31) / 32; return p;
 }
-INL V quads(const u8 *a, const u8 *c, const u8 *b, const u8 *d) { return _mm256_inserti128_si256(_mm256_castsi128_si256((X)_mm_loadh_pd(_mm_load_sd((double *)a), (double *)c)), (X)_mm_loadh_pd(_mm_load_sd((double *)b), (double *)d), 1); }
-INL V firsts(V a, V c, V b, V d) { return _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_unpacklo_epi64(_mm256_castsi256_si128(a), _mm256_castsi256_si128(c))), _mm_unpacklo_epi64(_mm256_castsi256_si128(b), _mm256_castsi256_si128(d)), 1); }
-/* Some name of the round is not where its hash says: find all eight. q: the ends of the rows. */
-NOINL void lookup(Tab *T, const u8 **q, u32 *off) {
-  for (int i = 0; i < 8; i++) {
-    const u8 *p = q[i] - 1 - _lzcnt_u32(_mm256_movemask_epi8(_mm256_cmpeq_epi8(ld(q[i] - 33), _mm256_set1_epi8('\n')))); V r = ld(p);
-    off[(i & 1) * 4 + (i >> 1)] = find_short(T, _mm256_and_si256(r, ld(FIRST + 32 - (u64)_tzcnt_u32(ends(r)))));
-  }
-}
-/* Rounds of eight rows, one per lane. The stages of neighbouring rounds overlap: the names of a round are compared while the next rows are being
-   split, so that every value has had time to arrive. */
-NOINL void run(Tab *T, int k) {
-  u8 *const base = T->base; const u8 *p[L], *q[L]; u32 off[8] __attribute__((aligned(32))); V d;
-  for (int i = 0; i < L; i++) p[i] = T->p[i];
-  V k0, k1, k2, k3, k4, k5, k6, k7, x;
-#if ORSLOW /* one test for the eight lanes */
-#define SPLIT(i) q[i] = p[i]; { V r = ld(p[i]); u32 m = ends(r), e = _tzcnt_u32(m & (m - 1)); far |= e; k##i = _mm256_and_si256(r, ld(FIRST + 32 - (u64)_tzcnt_u32(m))); p[i] += e + 1ull; }
-#define FAR if (unlikely(far & 32)) { for (int i = 0; i < 8; i++) if (p[i] - q[i] == 33) p[i] = long_rows(T, q[i], i); else p[i] = q[i]; k += T->budget; T->budget = 0; const u8 *o[8]; memcpy(o, q, 64); SPLIT(0) SPLIT(1) SPLIT(2) SPLIT(3) SPLIT(4) SPLIT(5) SPLIT(6) SPLIT(7) memcpy(q, o, 64); }
-#else
-#define SPLIT(i) q[i] = p[i]; { V r = ld(p[i]); u32 m = ends(r), e = m & (m - 1); if (unlikely(!e)) { p[i] = long_rows(T, p[i], i); k += T->budget; T->budget = 0; r = ld(p[i]); m = ends(r); e = m & (m - 1); } \
-    e = _tzcnt_u32(e); k##i = _mm256_and_si256(r, ld(FIRST + 32 - (u64)_tzcnt_u32(m))); p[i] += e + 1ull; }
-#define FAR
+/* Eight rows, one per lane. Returns the change to the number of rounds left. */
+INL int step(Tab *T, u8 *const base, const u8 **p, int first) {
+  u32 off[8] __attribute__((aligned(32))); u64 adv[8] __attribute__((aligned(32))); int more = 0;
+  const V semi = _mm256_set1_epi8(';');
+#define A(i) u32 g##i = _mm256_movemask_epi8(_mm256_cmpeq_epi8(semi, ld(p[i]))); if (unlikely(!g##i)) { p[i] = long_rows(T, p[i], first + i); more = 1; g##i = _mm256_movemask_epi8(_mm256_cmpeq_epi8(semi, ld(p[i]))); } u64 z##i = _tzcnt_u32(g##i); p[i] += z##i; V k##i = _mm256_and_si256(ld(p[i] - KEEP), ld(MASK + z##i));
+  R8(A)
+#if PF
+#define P(i) _mm_prefetch(p[i] + PF, _MM_HINT_T0);
+  R8(P)
 #endif
-#define HASH { V n1 = firsts(k0, k2, k1, k3), n2 = firsts(k4, k6, k5, k7);  /* lanes a c e g | b d f h */ \
-    _mm256_store_si256((V *)off, hash8(SHUF(n1, n2, 0x88), SHUF(n1, n2, 0xdd))); __asm__("" : "+m"(off)); }
-  /* the eight bytes before the end of the row: lo = .. .. .. c0, hi = c1 c2 '.' c4; c1 is a digit, '-' or ';' */
-#define TEMP { V t1 = quads(p[0] - 9, p[2] - 9, p[1] - 9, p[3] - 9), t2 = quads(p[4] - 9, p[6] - 9, p[5] - 9, p[7] - 9), lo = SHUF(t1, t2, 0x88), hi = SHUF(t1, t2, 0xdd); \
-    V ng = _mm256_srai_epi32(O(_mm256_slli_epi32(_mm256_cmpeq_epi8(hi, _mm256_set1_epi32(0x01010100 | '-')), 24), _mm256_andnot_si256(_mm256_slli_epi32(_mm256_cmpeq_epi8(hi, _mm256_set1_epi32(0x01010100 | ';')), 24), _mm256_cmpeq_epi8(lo, _mm256_set1_epi32('-' << 24 | 0x010101)))), 31); \
-    x = _mm256_shuffle_epi8(_mm256_broadcastsi128_si256(_mm_setr_epi8(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 0, 0, 0, 0, 0, 0)), hi); \
-    x = _mm256_madd_epi16(_mm256_maddubs_epi16(x, _mm256_set1_epi32(0x01000a64)), _mm256_set1_epi16(1)); \
-    x = _mm256_add_epi32(_mm256_sub_epi32(_mm256_xor_si256(x, ng), ng), _mm256_set1_epi32(BIAS)); }
-#define CHECK if (unlikely(!_mm256_testz_si256(d, d))) lookup(T, q, off);
+  V CROSS;
+  V n1 = _mm256_unpacklo_epi64(ab, cd), n2 = _mm256_unpacklo_epi64(ef, gh), t1 = _mm256_unpackhi_epi64(ab, cd), t2 = _mm256_unpackhi_epi64(ef, gh);
+  V lw = SHUF(t1, t2, 0x88); /* lanes a c e g | b d f h */
+  _mm256_store_si256((V *)off, hash8(SHUF(n1, n2, 0x88), SHUF(n1, n2, 0xdd), lw)); __asm__("" : "+m"(off));
+  V d = O(O(O(D(0, oa), D(1, ob)), O(D(2, oc), D(3, od))), O(O(D(4, oe), D(5, of)), O(D(6, og), D(7, oh))));
+  const V cm = _mm256_load_si256((V *)CMP);
+  if (unlikely(!_mm256_testz_si256(d, cm))) {
+#define F(i, o) if (!_mm256_testz_si256(D(i, o), cm)) { p[i] = miss(T, p[i], k##i, &o); k##i = row_at(p[i]); }
+    F(0, oa) F(1, ob) F(2, oc) F(3, od) F(4, oe) F(5, of) F(6, og) F(7, oh)
+    CROSS; t1 = _mm256_unpackhi_epi64(ab, cd), t2 = _mm256_unpackhi_epi64(ef, gh); lw = SHUF(t1, t2, 0x88);
+    more = 1;
+  }
+  if (unlikely(more)) { more = T->budget; T->budget = 0; }
+  /* the temperature: lw = .. .. ';' c0, hw = c1 c2 c3 c4 */
+  V hw = SHUF(t1, t2, 0xdd);
+  V ng = _mm256_srai_epi32(_mm256_cmpeq_epi8(lw, _mm256_set1_epi32('-' << 24 | 1 << 16)), 31);
+  V x = _mm256_blendv_epi8(O(_mm256_slli_epi32(hw, 8), _mm256_srli_epi32(lw, 24)), hw, ng);
+  V one = _mm256_srli_epi32(_mm256_cmpeq_epi8(x, _mm256_set1_epi32('\n' << 24)), 31);    /* 1 for d.d */
+  x = _mm256_subs_epu8(_mm256_sllv_epi32(x, _mm256_slli_epi32(one, 3)), _mm256_set1_epi8('0'));
+  x = _mm256_madd_epi16(_mm256_maddubs_epi16(x, _mm256_set1_epi32(0x01000a64)), _mm256_set1_epi16(1));
+  x = _mm256_add_epi32(_mm256_sub_epi32(_mm256_xor_si256(x, ng), ng), _mm256_set1_epi32(BIAS));
+  V len = _mm256_sub_epi32(_mm256_sub_epi32(_mm256_set1_epi32(6), ng), one), zero = _mm256_setzero_si256();
+  _mm256_store_si256((V *)adv, _mm256_unpacklo_epi32(len, zero)); _mm256_store_si256((V *)(adv + 4), _mm256_unpackhi_epi32(len, zero)); __asm__("" : "+m"(adv)); /* a c b d, e g f h */
+  p[0] += adv[0]; p[2] += adv[1]; p[1] += adv[2]; p[3] += adv[3]; p[4] += adv[4]; p[6] += adv[5]; p[5] += adv[6]; p[7] += adv[7];
+  V inc = _mm256_set1_epi32(1 << (SUMBITS - 32)), mx = _mm256_sub_epi32(zero, x);
+  V s1 = _mm256_unpacklo_epi32(x, inc), s2 = _mm256_unpackhi_epi32(x, inc), m1 = _mm256_unpacklo_epi32(x, mx), m2 = _mm256_unpackhi_epi32(x, mx);
 #define PAIR(z, oa, ob) { V v = z; X *pa = (X *)(base + 32 + (oa)), *pb = (X *)(base + 48 + (ob)); V old = _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_load_si128(pa)), _mm_load_si128(pb), 1); \
     V nw = _mm256_blend_epi32(_mm256_add_epi64(old, v), _mm256_min_epi32(old, v), 0xcc); _mm_store_si128(pa, _mm256_castsi256_si128(nw)); _mm_store_si128(pb, _mm256_extracti128_si256(nw, 1)); }
-#define ADD { V inc = _mm256_set1_epi32(1 << (SUMBITS - 32)), mx = _mm256_sub_epi32(_mm256_setzero_si256(), x); \
-    V s1 = _mm256_unpacklo_epi32(x, inc), s2 = _mm256_unpackhi_epi32(x, inc), M1 = _mm256_unpacklo_epi32(x, mx), M2 = _mm256_unpackhi_epi32(x, mx); \
-    PAIR(_mm256_unpacklo_epi64(s1, M1), oa, ob) PAIR(_mm256_unpackhi_epi64(s1, M1), oc, od) PAIR(_mm256_unpacklo_epi64(s2, M2), oe, of) PAIR(_mm256_unpackhi_epi64(s2, M2), og, oh) }
-#define C(i, o) d = O(d, D(i, o));
-  u32 far = 0;
-  R8(SPLIT) FAR
-  for (;;) {
-#if ORDER == 0   /* no overlap: the whole round at once */
-    HASH d = _mm256_setzero_si256(); C(0, oa) C(1, ob) C(2, oc) C(3, od) C(4, oe) C(5, of) C(6, og) C(7, oh)
-    for (int i = 0; i < 8; i++) q[i] = p[i];
-    CHECK TEMP ADD if (--k <= 0) break; far = 0; R8(SPLIT) FAR
-#elif ORDER == 1 /* the temperature between hash and compare */
-    HASH TEMP d = _mm256_setzero_si256(); C(0, oa) C(1, ob) C(2, oc) C(3, od) C(4, oe) C(5, of) C(6, og) C(7, oh)
-    for (int i = 0; i < 8; i++) q[i] = p[i];
-    CHECK ADD if (--k <= 0) break; far = 0; R8(SPLIT) FAR
-#else
-    HASH TEMP
-    d = _mm256_xor_si256(k0, KEY(oa)); if (--k <= 0) { C(1, ob) C(2, oc) C(3, od) C(4, oe) C(5, of) C(6, og) C(7, oh) for (int i = 0; i < 8; i++) q[i] = p[i]; CHECK ADD break; }
-    far = 0; SPLIT(0) C(1, ob) SPLIT(1) C(2, oc) SPLIT(2) C(3, od) SPLIT(3) C(4, oe) SPLIT(4) C(5, of) SPLIT(5) C(6, og) SPLIT(6) C(7, oh) SPLIT(7)
-    CHECK ADD FAR
+  PAIR(_mm256_unpacklo_epi64(s1, m1), oa, ob)
+  PAIR(_mm256_unpackhi_epi64(s1, m1), oc, od)
+  PAIR(_mm256_unpacklo_epi64(s2, m2), oe, of)
+  PAIR(_mm256_unpackhi_epi64(s2, m2), og, oh)
+  return more;
+}
+/* k rounds of G times eight rows */
+NOINL void run(Tab *T, int k) {
+  u8 *const base = T->base; const u8 *p[L]; for (int i = 0; i < L; i++) p[i] = T->p[i];
+  do {
+    k += step(T, base, p, 0);
+#if G > 1
+    k += step(T, base, p + 8, 8);
 #endif
-  }
+#if G > 2
+    k += step(T, base, p + 16, 16);
+#endif
+  } while (--k > 0);
   for (int i = 0; i < L; i++) T->p[i] = p[i];
   if (T->done) { for (int i = 0; i < L; i++) if (T->done >> i & 1) T->p[i] = T->q[i]; T->done = 0; }
 }
@@ -253,11 +253,11 @@ int main(int c, char **v) {
   pthread_t th[256]; for (long i = 1; i < nthreads; i++) pthread_create(&th[i], 0, work, (void *)i); work(0); for (int i = 1; i < nthreads; i++) pthread_join(th[i], 0);
   double t1 = now(); Row *rows = malloc(sizeof(Row) * 30000 * nthreads); u32 n = 0;
   for (int i = 0; i < nthreads; i++) { Tab *T = &tabs[i];
-    for (u32 j = 0; j < T->n; j++) { u8 *k = T->base + T->used[j]; u32 z = strlen((char *)k); if (z == 1 && *k == 1) continue; rows[n++] = (Row){k, z, T->tot[j]}; }
+    for (u32 j = 0; j < T->n; j++) { u8 *k = T->base + T->used[j]; int z = 0; while (!k[z]) z++; if (k[z] == 1 && z == KEEP - 1) continue; rows[n++] = (Row){k + z, KEEP - z, T->tot[j]}; }
     for (u32 j = 0; j < T->nl; j++) { Long *s = &T->l[T->lused[j]]; rows[n++] = (Row){s->name, s->len, T->ltot[j]}; } }
   qsort(rows, n, sizeof(Row), cmp); u32 m = 0;
   for (u32 i = 0; i < n; i++) if (m && !cmp(&rows[m - 1], &rows[i])) { Tot *a = &rows[m - 1].t, *b = &rows[i].t; a->cnt += b->cnt; a->sum += b->sum; if (b->min < a->min) a->min = b->min; if (b->max > a->max) a->max = b->max; } else rows[m++] = rows[i];
-  char *out = malloc(m * 130 + 10), *w = out; *w++ = '{'; for (u32 i = 0; i < m; i++) { Row *r = &rows[i]; w += sprintf(w, "%s%.*s=%.1f/%.1f/%.1f", i ? ", " : "", r->len, r->name, r->t.min / 10.0, mean(r->t.sum, r->t.cnt + !r->t.cnt), r->t.max / 10.0); } *w++ = '}'; *w++ = '\n';
+  char *out = malloc(m * 130 + 10), *w = out; *w++ = '{'; for (u32 i = 0; i < m; i++) { Row *r = &rows[i]; w += sprintf(w, "%s%.*s=%.1f/%.1f/%.1f", i ? ", " : "", r->len, r->name, r->t.min / 10.0, mean(r->t.sum, r->t.cnt), r->t.max / 10.0); } *w++ = '}'; *w++ = '\n';
   if (write(1, out, w - out) < 0) return 1;
 #if FORK
   close(1); char x = 0; if (write(pp[1], &x, 1) < 0) return 1;

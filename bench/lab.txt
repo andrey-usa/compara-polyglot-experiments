@@ -1,9 +1,4 @@
-t | c/second.c | -DSEG=70000
-u | c/rows.c | -DSEG=70000 -DNOFOLD
-uf | c/rows.c | -DSEG=70000
-ufout | c/rows.c | -DSEG=70000 -DLONGROW=long_row_out
-uf18 | c/rows.c | -DSEG=70000 -DBITS=18
-uf19 | c/rows.c | -DSEG=70000 -DBITS=19
-uf18s50 | c/rows.c | -DSEG=50000 -DBITS=18
-uf18s200 | c/rows.c | -DSEG=200000 -DBITS=18
-uf18ns | c/rows.c | -DSEG=70000 -DBITS=18 -mllvm -enable-misched=false -mllvm -enable-post-misched=false
+r | c/second.c | -DSEG=70000
+v17 | c/rows.c | -DSEG=70000 -DGROW=17
+v18 | c/rows.c | -DSEG=70000 -DGROW=18
+v19 | c/rows.c | -DSEG=70000 -DGROW=19
