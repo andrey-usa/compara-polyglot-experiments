@@ -13,5 +13,9 @@ C = [
 out = [{"name": n, "lang": l, "argv": [a.replace("{b}", f"{B}/{n}") for a in argv],
         "env": {"BLOOD_THREADS": T, "THREADS": T, "RAYON_NUM_THREADS": T}}
        for n, l, argv in C if os.path.exists(f"{B}/{n}")]
-names = [c["name"] for c in out]
-print(json.dumps({"reference": "austindonisan", "contenders": out}, indent=1))
+# The winning Java entry gives the output that the others are checked against. It runs once
+# per file on a plain JVM and is not timed.
+java = {"name": "winner", "lang": "java", "timed": False,
+        "argv": [os.environ["JAVA_HOME_21_X64"] + "/bin/java", "-Dstdout.encoding=UTF-8", "--enable-preview", "-cp", os.path.abspath("classes"),
+                 "dev.morling.onebrc.CalculateAverage_thomaswue", "--worker"]}
+print(json.dumps({"reference": "winner", "base": "austindonisan", "contenders": [java] + out}, indent=1))

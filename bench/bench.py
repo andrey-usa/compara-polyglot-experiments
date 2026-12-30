@@ -105,7 +105,7 @@ def main():
             v["check"] = f"FAILED: {e}"
         res[c["name"]] = v
         print(f"check {c['name']:24} {r['wall']:.3f}s  {v['check']}", flush=True)
-    live = [c for c in cs if not res[c["name"]]["check"].startswith("FAILED")]
+    live = [c for c in cs if c.get("timed", True) and not res[c["name"]]["check"].startswith("FAILED")]
     for i in range(rounds):  # rotate the order so no program always follows the same one
         k = i % len(live)
         order = live[k:] + live[:k]
@@ -116,7 +116,7 @@ def main():
             for k in ("wall", "total", "cpu", "rss_mb"):
                 v[k] = summary([r[k] for r in v["runs"]])
     json.dump(res, open(dest, "w"), indent=1)
-    base = res[cfg["reference"]]["wall"]["median"]
+    base = res[cfg["base"]]["wall"]["median"]
     print(f"\n{'program':24}{'lang':7}{'wall':>7}{'min':>7}{'1brc':>7}{'total':>7}{'cpu':>7}{'rss':>7}  vs   output")
     for n, v in sorted(((n, v) for n, v in res.items() if v["runs"]), key=lambda x: x[1]["wall"]["median"]):
         print(f"{n:24}{v['lang']:7}{v['wall']['median']:7.3f}{v['wall']['min']:7.3f}{v['wall']['trimmed']:7.3f}{v['total']['median']:7.3f}"

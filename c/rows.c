@@ -436,10 +436,13 @@ static int java_order(const void *a, const void *b) {
     if (x->name[i] != y->name[i]) return rank(x->name[i]) - rank(y->name[i]);
   return (int)x->len - (int)y->len;
 }
-// In tenths, half up, exactly.
-static i64 mean(const Total *t) {
-  i64 a = 2 * t->sum + t->n, b = 2 * t->n;
-  return a / b - (a % b < 0);
+// Half up, as the Java baseline and the winning entry; in steps, so that no fused
+// multiply-add changes a tie.
+static double mean(const Total *t) {
+  double x = t->sum / 10.0 / t->n;
+  x *= 10.0;
+  x += 0.5;
+  return __builtin_floor(x) / 10.0;
 }
 
 int main(int argc, char **argv) {
@@ -476,7 +479,7 @@ int main(int argc, char **argv) {
   }
   char *out = malloc(m * 140ull + 16), *w = out;
   *w++ = '{';
-  for (u32 i = 0; i < m; i++) w += sprintf(w, "%s%.*s=%.1f/%.1f/%.1f", i ? ", " : "", rows[i].len, rows[i].name, rows[i].t.min / 10.0, mean(&rows[i].t) / 10.0, rows[i].t.max / 10.0);
+  for (u32 i = 0; i < m; i++) w += sprintf(w, "%s%.*s=%.1f/%.1f/%.1f", i ? ", " : "", rows[i].len, rows[i].name, rows[i].t.min / 10.0, mean(&rows[i].t), rows[i].t.max / 10.0);
   w += sprintf(w, "}\n");
   for (char *q = out; q < w;) {
     ssize_t k = write(1, q, w - q);

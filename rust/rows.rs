@@ -627,8 +627,9 @@ fn main() {
     for (i, (name, t)) in all.iter().enumerate() {
         out.extend_from_slice(if i > 0 { b", " } else { b"" });
         out.extend_from_slice(name);
-        let mean = (2 * t.sum + t.n as i64).div_euclid(2 * t.n as i64); // in tenths, half up, exactly
-        write!(out, "={:.1}/{:.1}/{:.1}", t.min as f64 / 10.0, mean as f64 / 10.0, t.max as f64 / 10.0).unwrap();
+        // half up, as the Java baseline and the winning entry
+        let mean = (t.sum as f64 / 10.0 / t.n as f64 * 10.0 + 0.5).floor() / 10.0;
+        write!(out, "={:.1}/{:.1}/{:.1}", t.min as f64 / 10.0, mean, t.max as f64 / 10.0).unwrap();
     }
     out.extend_from_slice(b"}\n");
     std::io::stdout().write_all(&out).expect("write");

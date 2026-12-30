@@ -23,7 +23,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
     env:
       ROUNDS: 15
       WANT: EPYC 7763
@@ -58,10 +58,12 @@ jobs:
           git clone -q --depth 1 --filter=blob:none --sparse https://github.com/gunnarmorling/1brc gen
           (cd gen && git sparse-checkout set --no-cone --skip-checks \
             src/main/java/dev/morling/onebrc/CreateMeasurements.java \
-            src/main/java/dev/morling/onebrc/CreateMeasurements3.java data/weather_stations.csv)
+            src/main/java/dev/morling/onebrc/CreateMeasurements3.java \
+            src/main/java/dev/morling/onebrc/CalculateAverage_thomaswue.java data/weather_stations.csv)
           mkdir -p classes d413/data d10k/data
           cp gen/data/weather_stations.csv d10k/data/
           "$JAVA_HOME_21_X64/bin/javac" -d classes gen/src/main/java/dev/morling/onebrc/CreateMeasurements*.java
+          "$JAVA_HOME_21_X64/bin/javac" --enable-preview --source 21 -d classes gen/src/main/java/dev/morling/onebrc/CalculateAverage_thomaswue.java
           J="$JAVA_HOME_21_X64/bin/java -cp $PWD/classes"
           (cd d413 && $J dev.morling.onebrc.CreateMeasurements 200000000 | tail -1) &
           (cd d10k && $J dev.morling.onebrc.CreateMeasurements3 100000000 | tail -1 && mv measurements3.txt measurements.txt) &
