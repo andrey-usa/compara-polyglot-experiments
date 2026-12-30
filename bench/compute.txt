@@ -5,3 +5,8 @@ g1b15 | c/rows.c | -DG=1 -DBITS=15
 g1s16 | c/rows.c | -DG=1 -DSEG=16384
 first1 | c/first.c | -DG=1
 first2 | c/first.c | -DG=2
+g1s70 | c/rows.c | -DG=1 -DSEG=70000
+g2s70 | c/rows.c | -DG=2 -DSEG=70000
+g1l1 | c/rows.c | -DG=1 -DCN=16000 -DSEG=2000
+g1l1b | c/rows.c | -DG=1 -DCN=16000 -DSEG=2000 -DBITS=14
+g1nopie | c/rows.c | -DG=1 -no-pie -fno-pie

@@ -22,7 +22,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5, 6, 7, 8]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
     env:
       WANT: EPYC 7763
       ROUNDS: 9
@@ -37,7 +37,7 @@ jobs:
         run: |
           cpu=$(lscpu | sed -n 's/^Model name: *//p' | head -1)
           echo "cpu=$cpu" >> "$GITHUB_OUTPUT"
-          if [[ "$cpu" == *"$WANT"* ]]; then echo "go=1" >> "$GITHUB_OUTPUT"; fi
+          if [ ${{ matrix.shard }} -le 1 ] || [[ "$cpu" == *"$WANT"* ]]; then echo "go=1" >> "$GITHUB_OUTPUT"; fi
           lscpu | grep -E '^(Model name|CPU\(s\)|Thread|L1d|L2|L3)'; uname -r; free -m | sed -n 2p; findmnt -no FSTYPE,OPTIONS /
           cat /sys/kernel/mm/transparent_hugepage/{enabled,defrag}
 
@@ -62,6 +62,7 @@ jobs:
       - name: The scan alone
         if: steps.hw.outputs.go
         run: |
+          clang -O2 -march=native -w bench/lat.c -o lat && ./lat
           bench/compute.sh d413/measurements.txt 200000000 < bench/compute.txt | tee compute.txt
           echo "10,000 stations"; bench/compute.sh d10k/measurements.txt 100000000 < bench/compute.txt | tee computeb.txt
 

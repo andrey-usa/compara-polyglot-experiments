@@ -31,6 +31,9 @@ typedef uint8_t u8; typedef uint32_t u32; typedef uint64_t u64; typedef int32_t 
 #ifndef MODE
 #define MODE 0
 #endif
+#ifndef CN
+#define CN (1 << 20)
+#endif
 #define SLOTS (1u << BITS)
 #define LBITS 14
 #define LSLOTS (1u << LBITS)
@@ -199,7 +202,7 @@ static void *work(void *arg) {
   long id = (long)arg; Tab *T = &tabs[id]; double t0 = now(); T->base = huge(sizeof(Slot) * SLOTS + sizeof(Long) * LSLOTS); T->l = (Long *)(T->base + sizeof(Slot) * SLOTS);
   T->used = malloc(80000); T->lused = malloc(80000); T->tot = malloc(20000 * sizeof(Tot)); T->ltot = malloc(20000 * sizeof(Tot)); u64 done = 0;
 #if MODE == 2
-  u64 n = 1 << 20; u8 *b = huge(4 << 20); b += 4096; if (pread(fd, b, n, 0) < 0) return 0; while (b[n - 1] != '\n') n--; b[-1] = '\n'; memset(b + n, 0, 256);
+  u64 n = CN; u8 *b = huge(4 << 20); b += 4096; if (pread(fd, b, n, 0) < 0) return 0; while (b[n - 1] != '\n') n--; b[-1] = '\n'; memset(b + n, 0, 256);
   for (u64 k = 0; k < fsize / nthreads / n; k++) { scan(T, b, b + n); if ((done += n) > (128 << 20)) flush(T), done = 0; }
 #elif MODE == 1
   u8 *b = (u8 *)huge(WIN + (2 << 20)) + 4096;
