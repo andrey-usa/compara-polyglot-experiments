@@ -18,8 +18,9 @@ mkdir -p "$OUT"
 say() { echo; echo "=== $*"; }
 
 say "Machine"
-# As on the evaluation machine. A virtual machine doesn't let us; evaluate.sh then warns.
-{ echo off > /sys/devices/system/cpu/smt/control; } 2>/dev/null || true
+# As on the evaluation machine, where it can be set; evaluate.sh warns otherwise. KEEP_SMT=1 is for
+# small machines that would be left with fewer cores than CPUS names.
+[ -n "${KEEP_SMT:-}" ] || { echo off > /sys/devices/system/cpu/smt/control; } 2>/dev/null || true
 { echo 0 > /sys/devices/system/cpu/cpufreq/boost; } 2>/dev/null || true
 sysctl -qw vm.swappiness=10 || true
 {
@@ -52,6 +53,8 @@ findmnt -no FSTYPE,OPTIONS "$RAM" | tee -a "$OUT/machine.txt"
 cd "$RAM"
 [ -d 1brc ] || git clone -q https://github.com/gunnarmorling/1brc
 cd 1brc; git checkout -q "$COMMIT"
+
+taskset -c "$CPUS" true || { echo "CPUS=$CPUS are not all there: $(cat /sys/devices/system/cpu/online)"; exit 1; }
 
 say "Programs"
 threads=$(taskset -c "$CPUS" nproc)
