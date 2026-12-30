@@ -57,7 +57,7 @@ say "Programs"
 threads=$(taskset -c "$CPUS" nproc)
 cd "$HERE"; ONLY="rows-c rows-rust austindonisan blood-official" bash bench/build.sh "$RAM/src" "$RAM/bin" 2>&1 | tee "$OUT/build.txt"; cd "$RAM/1brc"
 # with the licence header that the project's build asks of every script
-launch() { { sed -n 1,16p test.sh; echo "$2"; } > "calculate_average_$1.sh"; chmod +x "calculate_average_$1.sh"; grep -q "^$1;" github_users.txt || echo "$1;$1" >> github_users.txt; }
+launch() { { sed -n 1,16p test.sh; echo; echo "$2"; } > "calculate_average_$1.sh"; chmod +x "calculate_average_$1.sh"; grep -q "^$1;" github_users.txt || echo "$1;$1" >> github_users.txt; }
 launch rows_c "exec $RAM/bin/rows-c measurements.txt"
 launch rows_rust "exec $RAM/bin/rows-rust measurements.txt"
 launch austindonisan "exec $RAM/bin/austindonisan measurements.txt $threads"
