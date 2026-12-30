@@ -158,14 +158,23 @@ NOINL void run(Tab *T, int k) {
 #define ADD { V inc = _mm256_set1_epi32(1 << (SUMBITS - 32)), mx = _mm256_sub_epi32(_mm256_setzero_si256(), x); \
     V s1 = _mm256_unpacklo_epi32(x, inc), s2 = _mm256_unpackhi_epi32(x, inc), M1 = _mm256_unpacklo_epi32(x, mx), M2 = _mm256_unpackhi_epi32(x, mx); \
     PAIR(_mm256_unpacklo_epi64(s1, M1), oa, ob) PAIR(_mm256_unpackhi_epi64(s1, M1), oc, od) PAIR(_mm256_unpacklo_epi64(s2, M2), oe, of) PAIR(_mm256_unpackhi_epi64(s2, M2), og, oh) }
+#if PF
+#define P2(i) _mm_prefetch(p[i] + PF, _MM_HINT_T0);
+#else
+#define P2(i)
+#endif
 #define C(i, o) d = O(d, D(i, o));
   R8(SPLIT)
   for (;;) { t ^= 8;
+#ifdef TFIRST
+    TEMP HASH d = D(0, oa);
+#else
     HASH TEMP d = D(0, oa);
+#endif
     if (--k <= 0) break;
     SPLIT(0) C(1, ob) SPLIT(1) C(2, oc) SPLIT(2) C(3, od) SPLIT(3) C(4, oe) SPLIT(4) C(5, of) SPLIT(5) C(6, og) SPLIT(6) C(7, oh) SPLIT(7)
     if (unlikely(!_mm256_testz_si256(d, d))) lookup(T, q + (t ^ 8), off);
-    ADD
+    ADD R8(P2)
   }
   C(1, ob) C(2, oc) C(3, od) C(4, oe) C(5, of) C(6, og) C(7, oh)
   if (!_mm256_testz_si256(d, d)) lookup(T, q + (t ^ 8), off);
@@ -231,9 +240,14 @@ static void *work(void *arg) {
   flush(T); busy[id] = now() - t0; return 0;
 }
 typedef struct { const u8 *name; u32 len; Tot t; } Row;
-static int cmp(const void *a, const void *b) { const Row *x = a, *y = b; int c = memcmp(x->name, y->name, x->len < y->len ? x->len : y->len); return c ? c : (int)x->len - (int)y->len; }
-/* half up, exact */
-static double mean(i64 s, i64 n) { i64 a = 2 * s + n, b = 2 * n, q = a / b; if (a % b < 0) q--; return q / 10.0; }
+/* The order of Java strings: by UTF-16 units, where what UTF-8 starts with 0xF0 and more comes before 0xEE and 0xEF. */
+static int rank(u8 c) { return c >= 0xF0 ? c - 0x10 + 0x0D : c >= 0xEE ? c + 0x20 : c; }
+static int cmp(const void *a, const void *b) {
+  const Row *x = a, *y = b; for (u32 i = 0; i < x->len && i < y->len; i++) if (x->name[i] != y->name[i]) return rank(x->name[i]) - rank(y->name[i]);
+  return (int)x->len - (int)y->len;
+}
+/* As the Java baseline rounds: half up, in doubles. */
+static double mean(i64 s, i64 n) { double x = s / 10.0 / n; x *= 10.0; x += 0.5; return __builtin_floor(x) / 10.0; } /* in steps, so that no fused multiply-add changes a tie */
 int main(int c, char **v) {
 #if FORK
   int pp[2]; if (pipe(pp)) return 1; if (fork()) { close(pp[1]); char x = 1; if (read(pp[0], &x, 1) != 1) return 1; _exit(x); }
