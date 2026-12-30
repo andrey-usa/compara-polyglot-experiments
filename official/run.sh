@@ -47,6 +47,8 @@ jdk() { # version URL: the JDKs of the evaluation; sdkman no longer offers all o
 }
 jdk 21.0.1-open https://download.java.net/java/GA/jdk21.0.1/415e3f918a1f4062a0074a2794853d0d/12/GPL/openjdk-21.0.1_linux-x64_bin.tar.gz
 jdk 21.0.2-graal https://download.oracle.com/graalvm/21/archive/graalvm-jdk-21.0.2_linux-x64_bin.tar.gz
+# sdkman puts only what `current` names on the PATH, and only when it starts
+ln -sfn 21.0.1-open "$HOME/.sdkman/candidates/java/current"
 
 say "RAM disk"
 mountpoint -q "$RAM" || { mkdir -p "$RAM"; mount -t tmpfs -o size=90% tmpfs "$RAM"; }
@@ -74,6 +76,7 @@ git diff --stat -- evaluate.sh evaluate_10K.sh test.sh tocsv.sh | tee -a "$OUT/m
 
 say "Data: $ROWS rows, $ROWS10K with 10,000 stations"
 set +u; . "$HOME/.sdkman/bin/sdkman-init.sh"; sdk use java 21.0.1-open; set -u
+java -version 2>&1 | grep -q '"21.0.1"' || { echo "not the evaluation's Java: $(command -v java)"; exit 1; }
 ./mvnw --quiet clean verify -DskipTests
 make() { # generator rows file
   [ -f "$3.out" ] && return
