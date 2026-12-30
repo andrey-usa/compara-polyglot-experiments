@@ -1,6 +1,6 @@
-u | c/second.c | -DSEG=70000 -DBITS=17
-w | c/rows.c | -DSEG=70000 -DGROW=19
-wq | c/rows.c | -DSEG=70000 -DGROW=19 -DQWALK
-wc | c/rows.c | -DSEG=70000 -DGROW=19 -DCONSTSHIFT=1
-wqc | c/rows.c | -DSEG=70000 -DGROW=19 -DQWALK -DCONSTSHIFT=1 -DPFL=256
-wqc16 | c/rows.c | -DSEG=70000 -DGROW=19 -DQWALK -DCONSTSHIFT=1 -DPFL=384 -DBITS=16
+wq | c/second.c | -DSEG=70000 -DGROW=19 -DQWALK
+now | c/rows.c | -DSEG=70000 -DGROW=19 -DQWALK
+now60 | c/rows.c | -DSEG=60000 -DGROW=19 -DQWALK
+now100 | c/rows.c | -DSEG=100000 -DGROW=19 -DQWALK
+nowt | c/rows.c | -DSEG=70000 -DGROW=19 -DQWALK -DTFIRST
+nowns | c/rows.c | -DSEG=70000 -DGROW=19 -DQWALK -mllvm -enable-misched=false -mllvm -enable-post-misched=false
