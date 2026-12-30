@@ -12,7 +12,7 @@ ROWS=${ROWS:-1000000000} ROWS10K=${ROWS10K:-$ROWS} CPUS=${CPUS:-0-7}
 HERE=$(cd "$(dirname "$0")/.." && pwd) RAM=${RAM:-/mnt/1brc} OUT=${OUT:-$HERE/out}
 COMMIT=db064194be375edc02d6dbcd21268ad40f7e2869
 JAVA=(thomaswue artsiomkorzun jerrinot)
-OTHER=(rows_c rows_rust austindonisan blood)
+OTHER=(rows_c rows_rust rows_c_map rows_rust_map austindonisan blood)
 mkdir -p "$OUT"
 
 say() { echo; echo "=== $*"; }
@@ -58,11 +58,13 @@ taskset -c "$CPUS" true || { echo "CPUS=$CPUS are not all there: $(cat /sys/devi
 
 say "Programs"
 threads=$(taskset -c "$CPUS" nproc)
-cd "$HERE"; ONLY="rows-c rows-rust austindonisan blood-official" bash bench/build.sh "$RAM/src" "$RAM/bin" 2>&1 | tee "$OUT/build.txt"; cd "$RAM/1brc"
+cd "$HERE"; ONLY="rows-c rows-rust rows-c-map rows-rust-map austindonisan blood-official" bash bench/build.sh "$RAM/src" "$RAM/bin" 2>&1 | tee "$OUT/build.txt"; cd "$RAM/1brc"
 # with the licence header that the project's build asks of every script
 launch() { { sed -n 1,16p test.sh; echo; echo "$2"; } > "calculate_average_$1.sh"; chmod +x "calculate_average_$1.sh"; grep -q "^$1;" github_users.txt || echo "$1;$1" >> github_users.txt; }
 launch rows_c "exec $RAM/bin/rows-c measurements.txt"
 launch rows_rust "exec $RAM/bin/rows-rust measurements.txt"
+launch rows_c_map "exec $RAM/bin/rows-c-map measurements.txt"
+launch rows_rust_map "exec $RAM/bin/rows-rust-map measurements.txt"
 launch austindonisan "exec $RAM/bin/austindonisan measurements.txt $threads"
 launch blood "export BLOOD_THREADS=$threads; exec $RAM/bin/blood-official measurements.txt"
 # Only what a smaller machine or file forces is changed in the official scripts.
