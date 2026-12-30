@@ -111,6 +111,9 @@ INL u32 ends(V x) { const V t = _mm256_broadcastsi128_si256(_mm_setr_epi8(1, 0, 
 #define og off[3]
 #define oh off[7]
 #define KEY(o) _mm256_load_si256((V *)(base + (o)))
+#ifndef ORDER
+#define ORDER 2
+#endif
 #define D(i, o) _mm256_xor_si256(k##i, KEY(o))
 //#define CROSS ab = _mm256_permute2x128_si256(k0, k1, 0x31), cd = _mm256_permute2x128_si256(k2, k3, 0x31), ef = _mm256_permute2x128_si256(k4, k5, 0x31), gh = _mm256_permute2x128_si256(k6, k7, 0x31)
 /* The row of this lane is longer than 32 bytes: do such rows here, one at a time, until a shorter one. A lane that runs out meanwhile gets a row that counts for nothing. */
@@ -125,56 +128,60 @@ NOINL const u8 *long_rows(Tab *T, const u8 *p, int i) {
 }
 INL V quads(const u8 *a, const u8 *c, const u8 *b, const u8 *d) { return _mm256_inserti128_si256(_mm256_castsi128_si256((X)_mm_loadh_pd(_mm_load_sd((double *)a), (double *)c)), (X)_mm_loadh_pd(_mm_load_sd((double *)b), (double *)d), 1); }
 INL V firsts(V a, V c, V b, V d) { return _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_unpacklo_epi64(_mm256_castsi256_si128(a), _mm256_castsi256_si128(c))), _mm_unpacklo_epi64(_mm256_castsi256_si128(b), _mm256_castsi256_si128(d)), 1); }
-/* Eight rows, one per lane. Returns the change to the number of rounds left. */
-INL int step(Tab *T, u8 *const base, const u8 **p, int first) {
-  u32 off[8] __attribute__((aligned(32))); int more = 0;
-#define A(i) V x##i = ld(p[i]); u32 m##i = ends(x##i), e##i = m##i & (m##i - 1); if (unlikely(!e##i)) { p[i] = long_rows(T, p[i], first + i); more = 1; x##i = ld(p[i]); m##i = ends(x##i); e##i = m##i & (m##i - 1); } \
-    V k##i = _mm256_and_si256(x##i, ld(FIRST + 32 - (u64)_tzcnt_u32(m##i))); p[i] += _tzcnt_u32(e##i) + 1ull;
-  R8(A)
-  if (unlikely(more)) { more = T->budget; T->budget = 0; }
-#if PF
-#define P(i) _mm_prefetch(p[i] + PF, _MM_HINT_T0);
-  R8(P)
-#endif
-  V n1 = firsts(k0, k2, k1, k3), n2 = firsts(k4, k6, k5, k7);  /* lanes a c e g | b d f h */
-  _mm256_store_si256((V *)off, hash8(SHUF(n1, n2, 0x88), SHUF(n1, n2, 0xdd))); __asm__("" : "+m"(off));
-  V d = O(O(O(D(0, oa), D(1, ob)), O(D(2, oc), D(3, od))), O(O(D(4, oe), D(5, of)), O(D(6, og), D(7, oh))));
-  if (unlikely(!_mm256_testz_si256(d, d))) {
-#define F(i, o) { V x = D(i, o); if (!_mm256_testz_si256(x, x)) o = find_short(T, k##i); }
-    F(0, oa) F(1, ob) F(2, oc) F(3, od) F(4, oe) F(5, of) F(6, og) F(7, oh)
+/* Some name of the round is not where its hash says: find all eight. q: the ends of the rows. */
+NOINL void lookup(Tab *T, const u8 **q, u32 *off) {
+  for (int i = 0; i < 8; i++) {
+    const u8 *p = q[i] - 1 - _lzcnt_u32(_mm256_movemask_epi8(_mm256_cmpeq_epi8(ld(q[i] - 33), _mm256_set1_epi8('\n')))); V r = ld(p);
+    off[(i & 1) * 4 + (i >> 1)] = find_short(T, _mm256_and_si256(r, ld(FIRST + 32 - (u64)_tzcnt_u32(ends(r)))));
   }
-  /* the eight bytes before the end of the row: lo = .. .. .. c0, D = c1 c2 '.' c4; c1 is a digit, '-' or ';' */
-  V t1 = quads(p[0] - 9, p[2] - 9, p[1] - 9, p[3] - 9), t2 = quads(p[4] - 9, p[6] - 9, p[5] - 9, p[7] - 9), lo = SHUF(t1, t2, 0x88), hi = SHUF(t1, t2, 0xdd);
-  V ng = _mm256_srai_epi32(O(_mm256_slli_epi32(_mm256_cmpeq_epi8(hi, _mm256_set1_epi32(0x01010100 | '-')), 24), _mm256_andnot_si256(_mm256_slli_epi32(_mm256_cmpeq_epi8(hi, _mm256_set1_epi32(0x01010100 | ';')), 24), _mm256_cmpeq_epi8(lo, _mm256_set1_epi32('-' << 24 | 0x010101)))), 31);
-  V x = _mm256_shuffle_epi8(_mm256_broadcastsi128_si256(_mm_setr_epi8(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 0, 0, 0, 0, 0, 0)), hi);
-  x = _mm256_madd_epi16(_mm256_maddubs_epi16(x, _mm256_set1_epi32(0x01000a64)), _mm256_set1_epi16(1));
-  x = _mm256_add_epi32(_mm256_sub_epi32(_mm256_xor_si256(x, ng), ng), _mm256_set1_epi32(BIAS));
-  V inc = _mm256_set1_epi32(1 << (SUMBITS - 32)), mx = _mm256_sub_epi32(_mm256_setzero_si256(), x);
-  V s1 = _mm256_unpacklo_epi32(x, inc), s2 = _mm256_unpackhi_epi32(x, inc), M1 = _mm256_unpacklo_epi32(x, mx), M2 = _mm256_unpackhi_epi32(x, mx);
+}
+/* Rounds of eight rows, one per lane. The stages of neighbouring rounds overlap: the names of a round are compared while the next rows are being
+   split, so that every value has had time to arrive. */
+NOINL void run(Tab *T, int k) {
+  u8 *const base = T->base; const u8 *p[L], *q[L]; u32 off[8] __attribute__((aligned(32))); V d;
+  for (int i = 0; i < L; i++) p[i] = T->p[i];
+  V k0, k1, k2, k3, k4, k5, k6, k7, x;
+#if ORSLOW /* one test for the eight lanes */
+#define SPLIT(i) q[i] = p[i]; { V r = ld(p[i]); u32 m = ends(r), e = _tzcnt_u32(m & (m - 1)); far |= e; k##i = _mm256_and_si256(r, ld(FIRST + 32 - (u64)_tzcnt_u32(m))); p[i] += e + 1ull; }
+#define FAR if (unlikely(far & 32)) { for (int i = 0; i < 8; i++) if (p[i] - q[i] == 33) p[i] = long_rows(T, q[i], i); else p[i] = q[i]; k += T->budget; T->budget = 0; const u8 *o[8]; memcpy(o, q, 64); SPLIT(0) SPLIT(1) SPLIT(2) SPLIT(3) SPLIT(4) SPLIT(5) SPLIT(6) SPLIT(7) memcpy(q, o, 64); }
+#else
+#define SPLIT(i) q[i] = p[i]; { V r = ld(p[i]); u32 m = ends(r), e = m & (m - 1); if (unlikely(!e)) { p[i] = long_rows(T, p[i], i); k += T->budget; T->budget = 0; r = ld(p[i]); m = ends(r); e = m & (m - 1); } \
+    e = _tzcnt_u32(e); k##i = _mm256_and_si256(r, ld(FIRST + 32 - (u64)_tzcnt_u32(m))); p[i] += e + 1ull; }
+#define FAR
+#endif
+#define HASH { V n1 = firsts(k0, k2, k1, k3), n2 = firsts(k4, k6, k5, k7);  /* lanes a c e g | b d f h */ \
+    _mm256_store_si256((V *)off, hash8(SHUF(n1, n2, 0x88), SHUF(n1, n2, 0xdd))); __asm__("" : "+m"(off)); }
+  /* the eight bytes before the end of the row: lo = .. .. .. c0, hi = c1 c2 '.' c4; c1 is a digit, '-' or ';' */
+#define TEMP { V t1 = quads(p[0] - 9, p[2] - 9, p[1] - 9, p[3] - 9), t2 = quads(p[4] - 9, p[6] - 9, p[5] - 9, p[7] - 9), lo = SHUF(t1, t2, 0x88), hi = SHUF(t1, t2, 0xdd); \
+    V ng = _mm256_srai_epi32(O(_mm256_slli_epi32(_mm256_cmpeq_epi8(hi, _mm256_set1_epi32(0x01010100 | '-')), 24), _mm256_andnot_si256(_mm256_slli_epi32(_mm256_cmpeq_epi8(hi, _mm256_set1_epi32(0x01010100 | ';')), 24), _mm256_cmpeq_epi8(lo, _mm256_set1_epi32('-' << 24 | 0x010101)))), 31); \
+    x = _mm256_shuffle_epi8(_mm256_broadcastsi128_si256(_mm_setr_epi8(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 0, 0, 0, 0, 0, 0)), hi); \
+    x = _mm256_madd_epi16(_mm256_maddubs_epi16(x, _mm256_set1_epi32(0x01000a64)), _mm256_set1_epi16(1)); \
+    x = _mm256_add_epi32(_mm256_sub_epi32(_mm256_xor_si256(x, ng), ng), _mm256_set1_epi32(BIAS)); }
+#define CHECK if (unlikely(!_mm256_testz_si256(d, d))) lookup(T, q, off);
 #define PAIR(z, oa, ob) { V v = z; X *pa = (X *)(base + 32 + (oa)), *pb = (X *)(base + 48 + (ob)); V old = _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_load_si128(pa)), _mm_load_si128(pb), 1); \
     V nw = _mm256_blend_epi32(_mm256_add_epi64(old, v), _mm256_min_epi32(old, v), 0xcc); _mm_store_si128(pa, _mm256_castsi256_si128(nw)); _mm_store_si128(pb, _mm256_extracti128_si256(nw, 1)); }
-#ifndef NOUPD
-  PAIR(_mm256_unpacklo_epi64(s1, M1), oa, ob)
-  PAIR(_mm256_unpackhi_epi64(s1, M1), oc, od)
-  PAIR(_mm256_unpacklo_epi64(s2, M2), oe, of)
-  PAIR(_mm256_unpackhi_epi64(s2, M2), og, oh)
+#define ADD { V inc = _mm256_set1_epi32(1 << (SUMBITS - 32)), mx = _mm256_sub_epi32(_mm256_setzero_si256(), x); \
+    V s1 = _mm256_unpacklo_epi32(x, inc), s2 = _mm256_unpackhi_epi32(x, inc), M1 = _mm256_unpacklo_epi32(x, mx), M2 = _mm256_unpackhi_epi32(x, mx); \
+    PAIR(_mm256_unpacklo_epi64(s1, M1), oa, ob) PAIR(_mm256_unpackhi_epi64(s1, M1), oc, od) PAIR(_mm256_unpacklo_epi64(s2, M2), oe, of) PAIR(_mm256_unpackhi_epi64(s2, M2), og, oh) }
+#define C(i, o) d = O(d, D(i, o));
+  u32 far = 0;
+  R8(SPLIT) FAR
+  for (;;) {
+#if ORDER == 0   /* no overlap: the whole round at once */
+    HASH d = _mm256_setzero_si256(); C(0, oa) C(1, ob) C(2, oc) C(3, od) C(4, oe) C(5, of) C(6, og) C(7, oh)
+    for (int i = 0; i < 8; i++) q[i] = p[i];
+    CHECK TEMP ADD if (--k <= 0) break; far = 0; R8(SPLIT) FAR
+#elif ORDER == 1 /* the temperature between hash and compare */
+    HASH TEMP d = _mm256_setzero_si256(); C(0, oa) C(1, ob) C(2, oc) C(3, od) C(4, oe) C(5, of) C(6, og) C(7, oh)
+    for (int i = 0; i < 8; i++) q[i] = p[i];
+    CHECK ADD if (--k <= 0) break; far = 0; R8(SPLIT) FAR
 #else
-  __asm__("" :: "x"(s1), "x"(M1), "x"(s2), "x"(M2));
+    HASH TEMP
+    d = _mm256_xor_si256(k0, KEY(oa)); if (--k <= 0) { C(1, ob) C(2, oc) C(3, od) C(4, oe) C(5, of) C(6, og) C(7, oh) for (int i = 0; i < 8; i++) q[i] = p[i]; CHECK ADD break; }
+    far = 0; SPLIT(0) C(1, ob) SPLIT(1) C(2, oc) SPLIT(2) C(3, od) SPLIT(3) C(4, oe) SPLIT(4) C(5, of) SPLIT(5) C(6, og) SPLIT(6) C(7, oh) SPLIT(7)
+    CHECK ADD FAR
 #endif
-  return more;
-}
-/* k rounds of G times eight rows */
-NOINL void run(Tab *T, int k) {
-  u8 *const base = T->base; const u8 *p[L]; for (int i = 0; i < L; i++) p[i] = T->p[i];
-  do {
-    k += step(T, base, p, 0);
-#if G > 1
-    k += step(T, base, p + 8, 8);
-#endif
-#if G > 2
-    k += step(T, base, p + 16, 16);
-#endif
-  } while (--k > 0);
+  }
   for (int i = 0; i < L; i++) T->p[i] = p[i];
   if (T->done) { for (int i = 0; i < L; i++) if (T->done >> i & 1) T->p[i] = T->q[i]; T->done = 0; }
 }

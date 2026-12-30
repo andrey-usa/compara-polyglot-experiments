@@ -1,7 +1,9 @@
-r | c/second.c |
 r70 | c/second.c | -DSEG=70000
-s | c/rows.c |
-s70 | c/rows.c | -DSEG=70000
-s70noupd | c/rows.c | -DSEG=70000 -DNOUPD
-s70b16 | c/rows.c | -DSEG=70000 -DBITS=16
-s2g | c/rows.c | -DSEG=70000 -DG=2
+o0 | c/rows.c | -DSEG=70000 -DORDER=0
+o1 | c/rows.c | -DSEG=70000 -DORDER=1
+o2 | c/rows.c | -DSEG=70000 -DORDER=2
+o0or | c/rows.c | -DSEG=70000 -DORDER=0 -DORSLOW=1
+o1or | c/rows.c | -DSEG=70000 -DORDER=1 -DORSLOW=1
+o2or | c/rows.c | -DSEG=70000 -DORDER=2 -DORSLOW=1
+o2ns | c/rows.c | -DSEG=70000 -DORDER=2 -mllvm -enable-misched=false -mllvm -enable-post-misched=false
+o2orns | c/rows.c | -DSEG=70000 -DORDER=2 -DORSLOW=1 -mllvm -enable-misched=false -mllvm -enable-post-misched=false
