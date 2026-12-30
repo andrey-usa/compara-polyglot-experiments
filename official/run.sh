@@ -1,0 +1,92 @@
+#!/usr/bin/env bash
+# The official evaluation of the One Billion Row Challenge, with programs in other languages
+# beside the three best Java entries. Everything the challenge fixes is taken from its own
+# repository: data generators, expected output, test.sh, evaluate.sh and evaluate_10K.sh.
+#
+# usage, as root:   ROWS=1000000000 CPUS=0-7 official/run.sh
+# The judged runs were made on a Hetzner AX161 (EPYC 7502P, 128 GB, SMT and turbo off), with
+# everything on a RAM disk. There the winner took 1.535 s, the second 1.587 s, the third 1.608 s;
+# a machine that gives those times again is a fair stand-in.
+set -euo pipefail
+ROWS=${ROWS:-1000000000} ROWS10K=${ROWS10K:-$ROWS} CPUS=${CPUS:-0-7}
+HERE=$(cd "$(dirname "$0")/.." && pwd) RAM=${RAM:-/mnt/1brc} OUT=${OUT:-$HERE/out}
+COMMIT=db064194be375edc02d6dbcd21268ad40f7e2869
+JAVA=(thomaswue artsiomkorzun jerrinot)
+OTHER=(rows_c rows_rust austindonisan blood)
+mkdir -p "$OUT"
+
+say() { echo; echo "=== $*"; }
+
+say "Machine"
+# As on the evaluation machine. A virtual machine doesn't let us; evaluate.sh then warns.
+echo off > /sys/devices/system/cpu/smt/control 2>/dev/null || true
+echo 0 > /sys/devices/system/cpu/cpufreq/boost 2>/dev/null || true
+sysctl -qw vm.swappiness=10 || true
+{
+  lscpu | grep -E '^(Model name|CPU\(s\)|Thread|Core|Socket|NUMA|L2|L3|CPU max|BogoMIPS|Hypervisor)' || true
+  echo "smt: $(cat /sys/devices/system/cpu/smt/active 2>/dev/null) boost: $(cat /sys/devices/system/cpu/cpufreq/boost 2>/dev/null) governor: $(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2>/dev/null)"
+  echo "thp: $(cat /sys/kernel/mm/transparent_hugepage/enabled) shmem: $(cat /sys/kernel/mm/transparent_hugepage/shmem_enabled)"
+  uname -r; . /etc/os-release; echo "$PRETTY_NAME"; free -m | sed -n 2p
+} 2>/dev/null | tee "$OUT/machine.txt"
+
+say "Tools"
+if command -v apt-get > /dev/null; then
+  apt-get -qq update; apt-get -qq install -y git curl unzip zip jq bc numactl hyperfine clang gcc zlib1g-dev python3 > /dev/null
+else
+  dnf -q install -y git curl unzip zip jq bc numactl hyperfine clang gcc zlib-devel python3 diffutils > /dev/null
+fi
+command -v rustup > /dev/null || { curl -fsSL https://sh.rustup.rs | sh -s -- -y -q --profile minimal; . "$HOME/.cargo/env"; }
+rustup -q toolchain install stable --profile minimal; rustup -q default stable
+[ -d "$HOME/.sdkman" ] || curl -fsSL https://get.sdkman.io | bash > /dev/null
+jdk() { # version URL: the JDKs of the evaluation; sdkman no longer offers all of them
+  local d="$HOME/.sdkman/candidates/java/$1"
+  [ -d "$d" ] && return
+  mkdir -p "$d"; curl -fsSL --retry 3 "$2" | tar -xz -C "$d" --strip-components 1
+}
+jdk 21.0.1-open https://download.java.net/java/GA/jdk21.0.1/415e3f918a1f4062a0074a2794853d0d/12/GPL/openjdk-21.0.1_linux-x64_bin.tar.gz
+jdk 21.0.2-graal https://download.oracle.com/graalvm/21/archive/graalvm-jdk-21.0.2_linux-x64_bin.tar.gz
+
+say "RAM disk"
+mountpoint -q "$RAM" || { mkdir -p "$RAM"; mount -t tmpfs -o size=90% tmpfs "$RAM"; }
+findmnt -no FSTYPE,OPTIONS "$RAM" | tee -a "$OUT/machine.txt"
+cd "$RAM"
+[ -d 1brc ] || git clone -q https://github.com/gunnarmorling/1brc
+cd 1brc; git checkout -q "$COMMIT"
+
+say "Programs"
+threads=$(taskset -c "$CPUS" nproc)
+cd "$HERE"; ONLY="rows-c rows-rust austindonisan blood-official" bash bench/build.sh "$RAM/src" "$RAM/bin" 2>&1 | tee "$OUT/build.txt"; cd "$RAM/1brc"
+launch() { printf '#!/bin/bash\n%s\n' "$2" > "calculate_average_$1.sh"; chmod +x "calculate_average_$1.sh"; grep -q "^$1;" github_users.txt || echo "$1;$1" >> github_users.txt; }
+launch rows_c "exec $RAM/bin/rows-c measurements.txt"
+launch rows_rust "exec $RAM/bin/rows-rust measurements.txt"
+launch austindonisan "exec $RAM/bin/austindonisan measurements.txt $threads"
+launch blood "export BLOOD_THREADS=$threads; exec $RAM/bin/blood-official measurements.txt"
+# Only what a smaller machine or file forces is changed in the official scripts.
+sed -i "s/--physcpubind=0-7 hyperfine/--physcpubind=$CPUS hyperfine/" evaluate.sh evaluate_10K.sh
+git diff --stat -- evaluate.sh evaluate_10K.sh test.sh tocsv.sh | tee -a "$OUT/machine.txt"
+
+say "Data: $ROWS rows, $ROWS10K with 10,000 stations"
+set +u; . "$HOME/.sdkman/bin/sdkman-init.sh"; sdk use java 21.0.1-open; set -u
+./mvnw --quiet clean verify -DskipTests
+make() { # generator rows file
+  [ -f "$3.out" ] && return
+  "./$1" "$2" | tail -1; mv "$4" "$3.txt"
+  ln -sf "$3.txt" measurements.txt; ./calculate_average_baseline.sh > "$3.out"; rm measurements.txt
+}
+make create_measurements.sh "$ROWS" measurements_1B measurements.txt
+make create_measurements3.sh "$ROWS10K" measurements_10K_1B measurements3.txt
+ls -la measurements_*
+
+evaluate() { # script name programs...
+  local s=$1 n=$2; shift 2
+  say "$n: $s $*"
+  "./$s" "$@" 2>&1 | tee "$OUT/$n.log" | sed -n '/Summary/,$p;/FAIL/p;/WARNING/p'
+  mkdir -p "$OUT/$n"; mv ./*-20*.out "$OUT/$n/"
+}
+if [ -f "$OUT/done" ]; then echo "already evaluated"; exit; fi
+evaluate evaluate.sh 1b-first "${JAVA[@]}" "${OTHER[@]}"
+evaluate evaluate.sh 1b-second $(printf '%s\n' "${JAVA[@]}" "${OTHER[@]}" | tac)   # the other way round, against drift
+evaluate evaluate_10K.sh 10k-first "${JAVA[@]}" "${OTHER[@]}"
+evaluate evaluate_10K.sh 10k-second $(printf '%s\n' "${JAVA[@]}" "${OTHER[@]}" | tac)
+python3 "$HERE/official/table.py" "$OUT" | tee "$OUT/table.txt"
+touch "$OUT/done"

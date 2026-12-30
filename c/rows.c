@@ -1,5 +1,6 @@
 // One Billion Row Challenge: lowest, mean and highest temperature of every station.
 // usage: rows FILE        build: clang -O3 -march=native rows.c -o rows -lpthread   (needs AVX2 and BMI)
+// The input has to follow the rules of the challenge: a malformed row is not noticed and gives a wrong result.
 //
 // Eight cursors ("lanes") walk through eight pieces of the input, and every round takes one row from each: their names are hashed, their numbers read
 // and their sums updated in one go, with AVX2. The stages of neighbouring rounds overlap, so that a value has arrived by the time it is needed.
@@ -7,6 +8,7 @@
 #include <fcntl.h>
 #include <immintrin.h>
 #include <pthread.h>
+#include <sched.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -451,7 +453,8 @@ int main(int argc, char **argv) {
   if ((file = open(argv[1], O_RDONLY)) < 0 || fstat(file, &st)) fail(argv[1]);
   size = st.st_size;
   map = st.st_blksize >= HUGE; // what a tmpfs with huge pages says
-  int threads = sysconf(_SC_NPROCESSORS_ONLN);
+  cpu_set_t cpus; // those this process may use, not all there are
+  int threads = sched_getaffinity(0, sizeof(cpus), &cpus) ? sysconf(_SC_NPROCESSORS_ONLN) : CPU_COUNT(&cpus);
   Table *tables = calloc(threads, sizeof(Table));
   pthread_t *ids = malloc(threads * sizeof(pthread_t));
   for (int i = 1; i < threads; i++) if (pthread_create(&ids[i], 0, work, &tables[i])) fail("thread");

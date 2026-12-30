@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Fetches every program at a fixed commit and builds it for this CPU into $BIN.
-# usage: build.sh SRC BIN   (runs the builds side by side; a failed one is reported and left out)
+# usage: [ONLY="name name"] build.sh SRC BIN   (runs the builds side by side; a failed one is reported and left out)
 set -uo pipefail
 SRC=$(realpath -m "$1") BIN=$(realpath -m "$2") LOG=$(realpath -m "$1")/logs
 mkdir -p "$SRC" "$BIN" "$LOG"
@@ -16,6 +16,7 @@ get() { # repo commit dir [sparse path]
 }
 one() { # `set -e` has no effect inside a && or || list, so the status is read apart
   local n=$1 rc; shift
+  [[ -z "${ONLY:-}" || " $ONLY " == *" $n "* ]] || return 0
   ( set -e; "$@" ) > "$LOG/$n.log" 2>&1; rc=$?
   if [ $rc -eq 0 ]; then echo "built  $n"; else echo "FAILED $n"; tail -5 "$LOG/$n.log"; fi
 }
