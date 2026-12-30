@@ -1,13 +1,3 @@
-base | -DUPD=0
-s70 | -DUPD=0 -DSEG=70000
-acc8 | -DUPD=1
-scalar | -DUPD=2
-noupd | -DUPD=3
-xmm | -DUPD=4
-nocmp | -DNOCMP
-nocmp-noupd | -DUPD=3 -DNOCMP
-sadv | -DSADV
-sadv-noupd | -DSADV -DUPD=3
-sadv-scalar | -DSADV -DUPD=2
-sadv-none | -DSADV -DUPD=3 -DNOCMP
-g2 | -DG=2
+s70 | -DSEG=70000
+s70-sadv-none | -DSEG=70000 -DSADV -DUPD=3 -DNOCMP
+s70-sadv-noupd | -DSEG=70000 -DSADV -DUPD=3

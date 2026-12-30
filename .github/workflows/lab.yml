@@ -15,7 +15,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
     env:
       WANT: EPYC 7763
     steps:
@@ -32,5 +32,6 @@ jobs:
           "$JAVA_HOME_21_X64/bin/javac" -d classes gen/src/main/java/dev/morling/onebrc/CreateMeasurements*.java
           J="$JAVA_HOME_21_X64/bin/java -cp $PWD/classes"
           (cd a && $J dev.morling.onebrc.CreateMeasurements 1000000 | tail -1); (cd b && $J dev.morling.onebrc.CreateMeasurements3 1000000 | tail -1 && mv measurements3.txt measurements.txt)
+          bench/piece.sh c/piece.c a/measurements.txt
           echo "413 stations"; bench/lab.sh a/measurements.txt < bench/lab.txt
           [ -f bench/labb.txt ] && { echo "10,000 stations"; bench/lab.sh b/measurements.txt < bench/labb.txt; } || true
