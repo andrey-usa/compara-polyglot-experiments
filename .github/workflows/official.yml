@@ -5,6 +5,7 @@ name: official
 on:
   push:
     branches: [experiment-208]
+    paths: [official/**, .github/workflows/official.yml]
 permissions:
   contents: read
 jobs:

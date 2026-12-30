@@ -1,5 +1,5 @@
 //! One Billion Row Challenge: lowest, mean and highest temperature of every station.
-//! usage: rows FILE
+//! usage: rows FILE. The input has to follow the rules of the challenge: a malformed row is not noticed and gives a wrong result.
 //!
 //! Eight cursors ("lanes") walk through eight pieces of the input, and every round takes one row from each: their names are hashed, their numbers read
 //! and their sums updated in one go, with AVX2. The stages of neighbouring rounds overlap, so that a value has arrived by the time it is needed.
@@ -164,6 +164,18 @@ fn elsewhere(k: __m256i) -> u32 {
     }
     h as u32
 }
+/// Another place for a long name whose first 16 and last 8 bytes many names share: from all of its bytes.
+#[cold]
+#[inline(never)]
+fn elsewhere_long(name: [__m256i; 4]) -> usize {
+    let words: [u64; 16] = unsafe { std::mem::transmute(name) };
+    let mut h = 0;
+    for w in words {
+        h = (h ^ w).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        h ^= h >> 32;
+    }
+    h as usize & (LONGS - 1)
+}
 /// Where lane i stands in the vectors: 0 2 4 6 1 3 5 7.
 const fn at(i: usize) -> usize {
     (i & 1) * 4 + (i >> 1)
@@ -258,6 +270,7 @@ impl Table {
         const K: u64 = 0x9E37_79B9_7F4A_7C15;
         let hash = ((word(p).wrapping_mul(K) ^ word(p.add(8))).wrapping_mul(K) ^ word(p.add(n - 8))).wrapping_mul(K);
         let mut i = (hash >> (64 - LONG_BITS)) as usize;
+        let mut tries = 1;
         loop {
             let s = self.long.add(i);
             let q = (*s).name.as_ptr();
@@ -267,7 +280,8 @@ impl Table {
             if _mm256_testz_si256(x, x) == 0 {
                 cold_path();
                 if (*s).key[31] != 0 {
-                    i = (i + 1) & (LONGS - 1);
+                    i = if tries == 8 { elsewhere_long([r, b, c, d]) } else { (i + 1) & (LONGS - 1) };
+                    tries += 1;
                     continue;
                 }
                 self.new_long(i, p, n, hash);
@@ -472,12 +486,13 @@ impl Table {
         let mut next = from;
         self.p = [to; 8];
         self.end = [to; 8];
-        let row_after = |p: *const u8| {
+        // the first row that starts at p or later, or `to`: the last row may lack its '\n'
+        let row_after = |p: *const u8, to: *const u8| {
             let mut p = p.sub(1);
-            while *p != b'\n' {
+            while p < to && *p != b'\n' {
                 p = p.add(1);
             }
-            p.add(1)
+            if p < to { p.add(1) } else { to }
         };
         let left = |t: &Table, i: usize| t.end[i] as isize - t.p[i] as isize;
         'all: loop {
@@ -487,7 +502,7 @@ impl Table {
                         self.p[i] = self.one_row(self.p[i]);
                     }
                     if next < to {
-                        self.p[i] = row_after(next);
+                        self.p[i] = row_after(next, to);
                         next = if to as usize - next as usize > PIECE + PIECE / 2 { next.add(PIECE) } else { to };
                         self.end[i] = next;
                         continue;
@@ -497,7 +512,7 @@ impl Table {
                     if left(self, j) < 1024 {
                         break 'all;
                     }
-                    let middle = row_after(self.p[j].offset(left(self, j) / 2));
+                    let middle = row_after(self.p[j].offset(left(self, j) / 2), self.end[j]);
                     self.p[i] = middle;
                     self.end[i] = self.end[j];
                     self.end[j] = middle;
@@ -627,8 +642,9 @@ fn main() {
     for (i, (name, t)) in all.iter().enumerate() {
         out.extend_from_slice(if i > 0 { b", " } else { b"" });
         out.extend_from_slice(name);
-        // half up, as the Java baseline and the winning entry
-        let mean = (t.sum as f64 / 10.0 / t.n as f64 * 10.0 + 0.5).floor() / 10.0;
+        // half up, as the Java baseline and the winning entry; not (x + 0.5).floor(): that sum rounds 0.49999999999999994 up to 1
+        let x = t.sum as f64 / 10.0 / t.n as f64 * 10.0;
+        let mean = (x.floor() + (x - x.floor() >= 0.5) as i32 as f64) / 10.0;
         write!(out, "={:.1}/{:.1}/{:.1}", t.min as f64 / 10.0, mean, t.max as f64 / 10.0).unwrap();
     }
     out.extend_from_slice(b"}\n");

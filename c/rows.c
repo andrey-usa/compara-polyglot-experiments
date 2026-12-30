@@ -172,6 +172,14 @@ APART __attribute__((cold)) void new_long(Table *t, Long *s, const u8 *p, u32 n,
   memcpy(s->key + 8, &i, 4);
   s->key[31] = 1;
 }
+// Another place for a long name whose first 16 and last 8 bytes many names share: from all of its bytes.
+APART __attribute__((cold)) u32 elsewhere_long(V r, V b, V c, V d) {
+  V v[4] = {r, b, c, d};
+  u64 w[16], h = 0;
+  memcpy(w, v, 128);
+  for (int i = 0; i < 16; i++) h = (h ^ w[i]) * 0x9E3779B97F4A7C15, h ^= h >> 32;
+  return h & (LONGS - 1);
+}
 // A row of more than 32 bytes, its first in r. Returns the key that stands in for its name; *e becomes the offset of its last byte.
 INLINE V long_row(Table *t, const u8 *p, V r, u32 *e) {
   V b = load(p + 32), c = load(p + 64), d = load(p + 96);
@@ -181,7 +189,7 @@ INLINE V long_row(Table *t, const u8 *p, V r, u32 *e) {
   r = _mm256_and_si256(r, load(m)), b = _mm256_and_si256(b, load(m + 32)), c = _mm256_and_si256(c, load(m + 64)), d = _mm256_and_si256(d, load(m + 96));
   const u64 K = 0x9E3779B97F4A7C15;
   u64 hash = ((word(p) * K ^ word(p + 8)) * K ^ word(p + n - 8)) * K;
-  for (u32 i = hash >> (64 - LONG_BITS);; i = (i + 1) & (LONGS - 1)) {
+  for (u32 i = hash >> (64 - LONG_BITS), tries = 1;; i = tries++ == 8 ? elsewhere_long(r, b, c, d) : (i + 1) & (LONGS - 1)) {
     Long *s = &t->longs[i];
     V x = _mm256_or_si256(_mm256_xor_si256(load(s->name), r), _mm256_xor_si256(load(s->name + 32), b));
     V y = _mm256_or_si256(_mm256_xor_si256(load(s->name + 64), c), _mm256_xor_si256(load(s->name + 96), d));
@@ -329,8 +337,11 @@ APART void run(Table *t, i32 rounds) {
   memcpy(t->p, ALL, sizeof t->p);
 }
 
-// The first row that starts at p or later.
-INLINE const u8 *row_after(const u8 *p) { return (const u8 *)rawmemchr(p - 1, '\n') + 1; }
+// The first row that starts at p or later, or `to`: the last row may lack its '\n'.
+INLINE const u8 *row_after(const u8 *p, const u8 *to) {
+  const u8 *e = memchr(p - 1, '\n', to - p + 1);
+  return e ? e + 1 : to;
+}
 // All rows that start in from..to. There is a '\n' before `from`, and there are 256 bytes after `to`.
 APART void scan(Table *t, const u8 *from, const u8 *to) {
   const u8 **p = t->p, **end = t->end, *next = from;
@@ -341,7 +352,7 @@ APART void scan(Table *t, const u8 *from, const u8 *to) {
       while (LEFT(i) < 32) { // no round takes more of a lane than that, except for long rows, which it counts
         while (p[i] < end[i]) p[i] = one_row(t, p[i]);
         if (next < to) {
-          p[i] = row_after(next);
+          p[i] = row_after(next, to);
           end[i] = next = to - next > PIECE + PIECE / 2 ? next + PIECE : to;
           continue;
         }
@@ -349,7 +360,7 @@ APART void scan(Table *t, const u8 *from, const u8 *to) {
         int j = 0;
         for (int l = 1; l < 8; l++) if (LEFT(l) > LEFT(j)) j = l;
         if (LEFT(j) < 1024) goto rest;
-        p[i] = row_after(p[j] + LEFT(j) / 2);
+        p[i] = row_after(p[j] + LEFT(j) / 2, end[j]);
         end[i] = end[j];
         end[j] = p[i];
       }
@@ -443,8 +454,8 @@ static int java_order(const void *a, const void *b) {
 static double mean(const Total *t) {
   double x = t->sum / 10.0 / t->n;
   x *= 10.0;
-  x += 0.5;
-  return __builtin_floor(x) / 10.0;
+  double f = __builtin_floor(x); // not floor(x + 0.5): that sum rounds 0.49999999999999994 up to 1
+  return (x - f >= 0.5 ? f + 1.0 : f) / 10.0;
 }
 
 int main(int argc, char **argv) {
@@ -453,8 +464,8 @@ int main(int argc, char **argv) {
   if ((file = open(argv[1], O_RDONLY)) < 0 || fstat(file, &st)) fail(argv[1]);
   size = st.st_size;
   map = st.st_blksize >= HUGE; // what a tmpfs with huge pages says
-  cpu_set_t cpus; // those this process may use, not all there are
-  int threads = sched_getaffinity(0, sizeof(cpus), &cpus) ? sysconf(_SC_NPROCESSORS_ONLN) : CPU_COUNT(&cpus);
+  cpu_set_t cpus; // the processors this process may use: evaluate.sh runs under numactl --physcpubind=0-7
+  int threads = sched_getaffinity(0, sizeof cpus, &cpus) ? sysconf(_SC_NPROCESSORS_ONLN) : CPU_COUNT(&cpus);
   Table *tables = calloc(threads, sizeof(Table));
   pthread_t *ids = malloc(threads * sizeof(pthread_t));
   for (int i = 1; i < threads; i++) if (pthread_create(&ids[i], 0, work, &tables[i])) fail("thread");
