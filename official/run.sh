@@ -32,7 +32,8 @@ sysctl -qw vm.swappiness=10 || true
 
 say "Tools"
 if command -v apt-get > /dev/null; then
-  apt-get -qq update; apt-get -qq install -y git curl unzip zip jq bc numactl hyperfine clang gcc zlib1g-dev python3 > /dev/null
+  export DEBIAN_FRONTEND=noninteractive
+  apt-get -qq update; apt-get -qq install -y ca-certificates procps git curl unzip zip jq bc numactl hyperfine clang gcc zlib1g-dev python3 > /dev/null
 else
   dnf -q install -y git curl unzip zip jq bc numactl hyperfine clang gcc zlib-devel python3 diffutils > /dev/null
 fi

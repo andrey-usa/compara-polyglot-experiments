@@ -2,10 +2,8 @@ name: official
 # The challenge's own evaluation script on a RAM disk, on what a hosted runner allows: four
 # vCPUs instead of eight cores, and files that fit its memory. The full version needs a server
 # with 128 GB; see official/run.sh.
-on:
-  push:
-    branches: [experiment-208]
-    paths: [official/**, .github/workflows/official.yml]
+on: workflow_dispatch
+
 permissions:
   contents: read
 jobs:
