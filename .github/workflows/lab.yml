@@ -15,9 +15,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
     env:
-      WANT: EPYC 7763
+      WANT: 7763|9V74
     steps:
       - uses: actions/checkout@v7
         with:
@@ -25,7 +25,7 @@ jobs:
       - name: Lab
         run: |
           lscpu | grep '^Model name'
-          [[ "$(lscpu)" == *"$WANT"* ]] || exit 0
+          [[ "$(lscpu)" =~ $WANT ]] || exit 0
           git clone -q --depth 1 --filter=blob:none --sparse https://github.com/gunnarmorling/1brc gen
           (cd gen && git sparse-checkout set --no-cone --skip-checks src/main/java/dev/morling/onebrc/CreateMeasurements.java src/main/java/dev/morling/onebrc/CreateMeasurements3.java data/weather_stations.csv)
           mkdir -p classes a b/data && cp gen/data/weather_stations.csv b/data/
