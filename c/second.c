@@ -142,11 +142,7 @@ INL int step(Tab *T, u8 *const base, const u8 **p, int first) {
   _mm256_store_si256((V *)off, hash8(SHUF(n1, n2, 0x88), SHUF(n1, n2, 0xdd), lw)); __asm__("" : "+m"(off));
   V d = O(O(O(D(0, oa), D(1, ob)), O(D(2, oc), D(3, od))), O(O(D(4, oe), D(5, of)), O(D(6, og), D(7, oh))));
   const V cm = _mm256_load_si256((V *)CMP);
-#ifdef NOCMP
-  __asm__(""::"x"(d)); if (0) {
-#else
   if (unlikely(!_mm256_testz_si256(d, cm))) {
-#endif
 #define F(i, o) if (!_mm256_testz_si256(D(i, o), cm)) { p[i] = miss(T, p[i], k##i, &o); k##i = row_at(p[i]); }
     F(0, oa) F(1, ob) F(2, oc) F(3, od) F(4, oe) F(5, of) F(6, og) F(7, oh)
     CROSS; t1 = _mm256_unpackhi_epi64(ab, cd), t2 = _mm256_unpackhi_epi64(ef, gh); lw = SHUF(t1, t2, 0x88);
@@ -163,42 +159,15 @@ INL int step(Tab *T, u8 *const base, const u8 **p, int first) {
   x = _mm256_add_epi32(_mm256_sub_epi32(_mm256_xor_si256(x, ng), ng), _mm256_set1_epi32(BIAS));
   V len = _mm256_sub_epi32(_mm256_sub_epi32(_mm256_set1_epi32(6), ng), one), zero = _mm256_setzero_si256();
   _mm256_store_si256((V *)adv, _mm256_unpacklo_epi32(len, zero)); _mm256_store_si256((V *)(adv + 4), _mm256_unpackhi_epi32(len, zero)); __asm__("" : "+m"(adv)); /* a c b d, e g f h */
-#ifdef SADV
-#define SA(i) { u64 w; memcpy(&w, p[i] + 1, 8); p[i] += (_tzcnt_u64(~w & 0x10101000) >> 3) + 3; }
-  R8(SA)
-  if (0)
-#endif
-  { p[0] += adv[0]; p[2] += adv[1]; p[1] += adv[2]; p[3] += adv[3]; p[4] += adv[4]; p[6] += adv[5]; p[5] += adv[6]; p[7] += adv[7]; }
+  p[0] += adv[0]; p[2] += adv[1]; p[1] += adv[2]; p[3] += adv[3]; p[4] += adv[4]; p[6] += adv[5]; p[5] += adv[6]; p[7] += adv[7];
   V inc = _mm256_set1_epi32(1 << (SUMBITS - 32)), mx = _mm256_sub_epi32(zero, x);
   V s1 = _mm256_unpacklo_epi32(x, inc), s2 = _mm256_unpackhi_epi32(x, inc), m1 = _mm256_unpacklo_epi32(x, mx), m2 = _mm256_unpackhi_epi32(x, mx);
 #define PAIR(z, oa, ob) { V v = z; X *pa = (X *)(base + 32 + (oa)), *pb = (X *)(base + 48 + (ob)); V old = _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_load_si128(pa)), _mm_load_si128(pb), 1); \
     V nw = _mm256_blend_epi32(_mm256_add_epi64(old, v), _mm256_min_epi32(old, v), 0xcc); _mm_store_si128(pa, _mm256_castsi256_si128(nw)); _mm_store_si128(pb, _mm256_extracti128_si256(nw, 1)); }
-#ifndef UPD
-#define UPD 0
-#endif
-#if UPD == 0
   PAIR(_mm256_unpacklo_epi64(s1, m1), oa, ob)
   PAIR(_mm256_unpackhi_epi64(s1, m1), oc, od)
   PAIR(_mm256_unpacklo_epi64(s2, m2), oe, of)
   PAIR(_mm256_unpackhi_epi64(s2, m2), og, oh)
-#elif UPD == 1 /* an accumulator per lane */
-#define PAIR8(z, oa, ob, i, j) { V v = z; u8 *const acc8 = base + sizeof(Slot) * SLOTS + sizeof(Long) * LSLOTS, *pa = acc8 + 2ull * (oa) + 16 * i, *pb = acc8 + 2ull * (ob) + 16 * j; V old = _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_load_si128((X *)pa)), _mm_load_si128((X *)pb), 1); \
-    V nw = _mm256_blend_epi32(_mm256_add_epi64(old, v), _mm256_min_epi32(old, v), 0xcc); _mm_store_si128((X *)pa, _mm256_castsi256_si128(nw)); _mm_store_si128((X *)pb, _mm256_extracti128_si256(nw, 1)); }
-  PAIR8(_mm256_unpacklo_epi64(s1, m1), oa, ob, 0, 1)
-  PAIR8(_mm256_unpackhi_epi64(s1, m1), oc, od, 2, 3)
-  PAIR8(_mm256_unpacklo_epi64(s2, m2), oe, of, 4, 5)
-  PAIR8(_mm256_unpackhi_epi64(s2, m2), og, oh, 6, 7)
-#elif UPD == 2 /* one accumulator, scalar */
-  u64 w[8] __attribute__((aligned(32))); _mm256_store_si256((V *)w, s1); _mm256_store_si256((V *)(w + 4), s2); __asm__("" : "+m"(w));
-#define ONE(o, i) { u64 q = w[i]; Acc *a = (Acc *)(base + 32 + (o)); a->sc += q; if (unlikely((i32)q < a->min)) a->min = (i32)q; if (unlikely((i32)q > a->neg)) a->neg = (i32)q; }
-  ONE(oa, 0) ONE(oc, 1) ONE(ob, 2) ONE(od, 3) ONE(oe, 4) ONE(og, 5) ONE(of, 6) ONE(oh, 7)
-#elif UPD == 3
-  __asm__("" :: "x"(s1), "x"(m1), "x"(s2), "x"(m2));
-#elif UPD == 4 /* two accumulators, pairs, but all loads of the round first */
-  V v1 = _mm256_unpacklo_epi64(s1, m1), v2 = _mm256_unpackhi_epi64(s1, m1), v3 = _mm256_unpacklo_epi64(s2, m2), v4 = _mm256_unpackhi_epi64(s2, m2);
-#define P128(o, k, v, half) { X *pa = (X *)(base + 32 + 16 * k + (o)); X q = half ? _mm256_extracti128_si256(v, 1) : _mm256_castsi256_si128(v), old = _mm_load_si128(pa); _mm_store_si128(pa, _mm_blend_epi32(_mm_add_epi64(old, q), _mm_min_epi32(old, q), 0xc)); }
-  P128(oa, 0, v1, 0) P128(ob, 1, v1, 1) P128(oc, 0, v2, 0) P128(od, 1, v2, 1) P128(oe, 0, v3, 0) P128(of, 1, v3, 1) P128(og, 0, v4, 0) P128(oh, 1, v4, 1)
-#endif
   return more;
 }
 /* k rounds of G times eight rows */
@@ -242,7 +211,7 @@ static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
 static void *huge(u64 n) { n = (n + (2 << 20) - 1) & -(u64)(2 << 20); u8 *m = mmap(0, n + (2 << 20), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0); m = (u8 *)(((u64)m + (2 << 20) - 1) & -(u64)(2 << 20)); madvise(m, n, MADV_HUGEPAGE); return m; }
 static Tab tabs[256]; static double busy[256];
 static void *work(void *arg) {
-  long id = (long)arg; Tab *T = &tabs[id]; double t0 = now(); T->base = huge(sizeof(Slot) * SLOTS + sizeof(Long) * LSLOTS + (UPD == 1 ? 128ull * (SLOTS + 3 * LSLOTS) : 0)); T->l = (Long *)(T->base + sizeof(Slot) * SLOTS);
+  long id = (long)arg; Tab *T = &tabs[id]; double t0 = now(); T->base = huge(sizeof(Slot) * SLOTS + sizeof(Long) * LSLOTS); T->l = (Long *)(T->base + sizeof(Slot) * SLOTS);
   T->used = malloc(80000); T->lused = malloc(80000); T->tot = malloc(20000 * sizeof(Tot)); T->ltot = malloc(20000 * sizeof(Tot)); u64 done = 0;
 #if MODE == 2
   u64 n = CN; u8 *b = huge(4 << 20); b += 4096; if (pread(fd, b, n, 0) < 0) return 0; while (b[n - 1] != '\n') n--; b[-1] = '\n'; memset(b + n, 0, 256);
@@ -288,7 +257,7 @@ int main(int c, char **v) {
     for (u32 j = 0; j < T->nl; j++) { Long *s = &T->l[T->lused[j]]; rows[n++] = (Row){s->name, s->len, T->ltot[j]}; } }
   qsort(rows, n, sizeof(Row), cmp); u32 m = 0;
   for (u32 i = 0; i < n; i++) if (m && !cmp(&rows[m - 1], &rows[i])) { Tot *a = &rows[m - 1].t, *b = &rows[i].t; a->cnt += b->cnt; a->sum += b->sum; if (b->min < a->min) a->min = b->min; if (b->max > a->max) a->max = b->max; } else rows[m++] = rows[i];
-  char *out = malloc(m * 130 + 10), *w = out; *w++ = '{'; for (u32 i = 0; i < m; i++) { Row *r = &rows[i]; w += sprintf(w, "%s%.*s=%.1f/%.1f/%.1f", i ? ", " : "", r->len, r->name, r->t.min / 10.0, mean(r->t.sum, r->t.cnt + !r->t.cnt), r->t.max / 10.0); } *w++ = '}'; *w++ = '\n';
+  char *out = malloc(m * 130 + 10), *w = out; *w++ = '{'; for (u32 i = 0; i < m; i++) { Row *r = &rows[i]; w += sprintf(w, "%s%.*s=%.1f/%.1f/%.1f", i ? ", " : "", r->len, r->name, r->t.min / 10.0, mean(r->t.sum, r->t.cnt), r->t.max / 10.0); } *w++ = '}'; *w++ = '\n';
   if (write(1, out, w - out) < 0) return 1;
 #if FORK
   close(1); char x = 0; if (write(pp[1], &x, 1) < 0) return 1;

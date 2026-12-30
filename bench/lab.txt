@@ -1,1 +1,7 @@
-s70 | -DSEG=70000
+r | c/second.c |
+r70 | c/second.c | -DSEG=70000
+s | c/rows.c |
+s70 | c/rows.c | -DSEG=70000
+s70noupd | c/rows.c | -DSEG=70000 -DNOUPD
+s70b16 | c/rows.c | -DSEG=70000 -DBITS=16
+s2g | c/rows.c | -DSEG=70000 -DG=2
