@@ -28,6 +28,9 @@ typedef uint8_t u8; typedef uint32_t u32; typedef uint64_t u64; typedef int32_t 
 #ifndef PF
 #define PF 0
 #endif
+#ifndef PFL
+#define PFL PF
+#endif
 #ifndef MODE
 #define MODE 0
 #endif
@@ -128,6 +131,8 @@ NOINL const u8 *one_row(Tab *T, const u8 *p) {
 //#define CROSS ab = _mm256_permute2x128_si256(k0, k1, 0x31), cd = _mm256_permute2x128_si256(k2, k3, 0x31), ef = _mm256_permute2x128_si256(k4, k5, 0x31), gh = _mm256_permute2x128_si256(k6, k7, 0x31)
 INL V quads(const u8 *a, const u8 *c, const u8 *b, const u8 *d) { return _mm256_inserti128_si256(_mm256_castsi128_si256((X)_mm_loadh_pd(_mm_load_sd((double *)a), (double *)c)), (X)_mm_loadh_pd(_mm_load_sd((double *)b), (double *)d), 1); }
 INL V firsts(V a, V c, V b, V d) { return _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_unpacklo_epi64(_mm256_castsi256_si128(a), _mm256_castsi256_si128(c))), _mm_unpacklo_epi64(_mm256_castsi256_si128(b), _mm256_castsi256_si128(d)), 1); }
+INL const u8 *row_before(const u8 *p) { for (p--;; p -= 32) { u32 m = _mm256_movemask_epi8(_mm256_cmpeq_epi8(ld(p - 32), _mm256_set1_epi8('\n'))); if (m) return p - _lzcnt_u32(m); } }
+NOINL const u8 **starts(const u8 *const *p, const u8 **q, int back) { for (int i = 0; i < 8; i++) { q[i] = row_before(p[i]); if (back == 2) q[i] = row_before(q[i]); } return q; }
 /* Some name of the round is not where its hash says. q: the starts of the rows. Mostly it is one short name. */
 NOINL void lookup(Tab *T, const u8 *const *q, u32 *off) {
   u32 bad = 0, far = 0; V k[8];
@@ -140,10 +145,17 @@ NOINL void lookup(Tab *T, const u8 *const *q, u32 *off) {
 #endif
 /* Rounds of eight rows, one per lane; every lane has at least 32 * k bytes left. The stages of neighbouring rounds overlap: the names of a round are
    compared while the next rows are being split, so that every value has had time to arrive. */
-NOINL void run(Tab *T, int k) {
-  u8 *const base = T->base; const u8 *p[8], *q[16]; u64 t = 0; const V shift = _mm256_set1_epi32(26 - T->bits), mask = _mm256_set1_epi32(((1u << T->bits) - 1) << 6); u32 off[8] __attribute__((aligned(32))); V d, x, k0, k1, k2, k3, k4, k5, k6, k7;
+INL void rounds(Tab *T, int k, const u32 bits, const int pf) {
+  u8 *const base = T->base; const u8 *p[8], *q[16]; u64 t = 0; const V shift = _mm256_set1_epi32(26 - bits), mask = _mm256_set1_epi32(((1u << bits) - 1) << 6); u32 off[8] __attribute__((aligned(32))); V d, x, k0, k1, k2, k3, k4, k5, k6, k7;
   for (int i = 0; i < 8; i++) p[i] = T->p[i];
-#define SPLIT(i) q[t + i] = p[i]; { V r = ld(p[i]); u32 m = ends(r), e = m & (m - 1); if (unlikely(!e)) { k##i = LONGROW(T, p[i], r, &e); k -= e >> 5; } else { e = _tzcnt_u32(e); k##i = first(r, _tzcnt_u32(m)); } p[i] += e + 1ull; }
+#ifdef QWALK
+#define SAVE(i)
+#define START(back) starts(p, q, back)
+#else
+#define SAVE(i) q[t + i] = p[i];
+#define START(back) (q + (t ^ 8))
+#endif
+#define SPLIT(i) SAVE(i) { V r = ld(p[i]); u32 m = ends(r), e = m & (m - 1); if (unlikely(!e)) { k##i = LONGROW(T, p[i], r, &e); k -= e >> 5; } else { e = _tzcnt_u32(e); k##i = first(r, _tzcnt_u32(m)); } p[i] += e + 1ull; }
 #define HASH { V n1 = fold4(k0, k2, k1, k3), n2 = fold4(k4, k6, k5, k7);  /* lanes a c e g | b d f h */ \
     _mm256_store_si256((V *)off, hash8(SHUF(n1, n2, 0x88), SHUF(n1, n2, 0xdd), shift, mask)); __asm__("" : "+m"(off)); }
   /* The eight bytes before the end of the row: lo = .. .. .. c0, hi = c1 c2 '.' c4. c1 is a digit, '-' (then c0 is ';') or ';' (then c0 is the last of the name).
@@ -158,11 +170,7 @@ NOINL void run(Tab *T, int k) {
 #define ADD { V inc = _mm256_set1_epi32(1 << (SUMBITS - 32)), mx = _mm256_sub_epi32(_mm256_setzero_si256(), x); \
     V s1 = _mm256_unpacklo_epi32(x, inc), s2 = _mm256_unpackhi_epi32(x, inc), M1 = _mm256_unpacklo_epi32(x, mx), M2 = _mm256_unpackhi_epi32(x, mx); \
     PAIR(_mm256_unpacklo_epi64(s1, M1), oa, ob) PAIR(_mm256_unpackhi_epi64(s1, M1), oc, od) PAIR(_mm256_unpacklo_epi64(s2, M2), oe, of) PAIR(_mm256_unpackhi_epi64(s2, M2), og, oh) }
-#if PF
-#define P2(i) _mm_prefetch(p[i] + PF, _MM_HINT_T0);
-#else
-#define P2(i)
-#endif
+#define P2(i) if (pf) _mm_prefetch(p[i] + pf, _MM_HINT_T0);
 #define C(i, o) d = O(d, D(i, o));
   R8(SPLIT)
   for (;;) { t ^= 8;
@@ -173,14 +181,24 @@ NOINL void run(Tab *T, int k) {
 #endif
     if (--k <= 0) break;
     SPLIT(0) C(1, ob) SPLIT(1) C(2, oc) SPLIT(2) C(3, od) SPLIT(3) C(4, oe) SPLIT(4) C(5, of) SPLIT(5) C(6, og) SPLIT(6) C(7, oh) SPLIT(7)
-    if (unlikely(!_mm256_testz_si256(d, d))) lookup(T, q + (t ^ 8), off);
+    if (unlikely(!_mm256_testz_si256(d, d))) lookup(T, START(2), off);
     ADD R8(P2)
   }
   C(1, ob) C(2, oc) C(3, od) C(4, oe) C(5, of) C(6, og) C(7, oh)
-  if (!_mm256_testz_si256(d, d)) lookup(T, q + (t ^ 8), off);
+  if (!_mm256_testz_si256(d, d)) lookup(T, START(1), off);
   ADD
   for (int i = 0; i < 8; i++) T->p[i] = p[i];
 }
+#ifndef CONSTSHIFT
+#define CONSTSHIFT 0
+#endif
+#if CONSTSHIFT
+NOINL void run_small(Tab *T, int k) { rounds(T, k, BITS, PF); }
+NOINL void run_large(Tab *T, int k) { rounds(T, k, GROW, PFL); }
+#define run(T, k) (T->bits == BITS ? run_small : run_large)(T, k)
+#else
+NOINL void run(Tab *T, int k) { rounds(T, k, T->bits, PF); }
+#endif
 NOINL void grow(Tab *T) {
   Slot *old = malloc(T->n * sizeof(Slot)); u32 n = T->n; for (u32 i = 0; i < n; i++) { Slot *s = (Slot *)(T->base + T->used[i]); old[i] = *s; *s = (Slot){0}; }
   T->bits = GROW; T->n = 0; for (u32 i = 0; i < n; i++) { V k = ld(old[i].key); u32 h = find(T, k); memcpy(((Slot *)(T->base + h))->a, old[i].a, 32); }
@@ -241,7 +259,7 @@ static void *work(void *arg) {
 }
 typedef struct { const u8 *name; u32 len; Tot t; } Row;
 /* The order of Java strings: by UTF-16 units, where what UTF-8 starts with 0xF0 and more comes before 0xEE and 0xEF. */
-static int rank(u8 c) { return c >= 0xF0 ? c - 0x10 + 0x0D : c >= 0xEE ? c + 0x20 : c; }
+static int rank(u8 c) { return c == 0xEE || c == 0xEF ? c + 0x20 : c; }
 static int cmp(const void *a, const void *b) {
   const Row *x = a, *y = b; for (u32 i = 0; i < x->len && i < y->len; i++) if (x->name[i] != y->name[i]) return rank(x->name[i]) - rank(y->name[i]);
   return (int)x->len - (int)y->len;
