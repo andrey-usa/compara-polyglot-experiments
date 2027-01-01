@@ -38,6 +38,8 @@ priv const SPAN: u64 = 8388608
 priv const IN_SPAN: u32 = 8388607
 priv const TAIL: u64 = 512
 priv const PAGE: u64 = 4096
+priv const TO_PAGE: u64 = PAGE - 16 // large blocks begin 16 bytes into a page
+priv const WAY: u32 = 0 // to the file: 0 the fastest by trial, 1 mapped, 2 mapped and read ahead, 3 copied. Others than 0 only for measuring
 priv const UNIT: u64 = SPAN - 2 * PAGE // what a thread takes from the file at a time. It begins PAGE into the slice, and its last row ends before SPAN
 
 // The table: first MASKS + (n ^ 31), which keeps the first n + 1 of 32 bytes, and MASKS128 + (n ^ 127) for the first n + 1 of 128.
@@ -51,7 +53,7 @@ priv const IN_MOVES: u32 = 4095 << 2
 priv const SLOTS: u64 = 512 + 16384
 priv const IN_SLOTS: u32 = ((1 << 20) - 1) << 6
 priv const TABLE_SIZE: u64 = SLOTS + (64 << 20)
-priv const ALIGN: u64 = 48 // large blocks begin 16 bytes into a page: this puts the slots into cache lines
+priv const ALIGN: u64 = 48 // puts the slots into cache lines, see TO_PAGE
 // A longer name: 128 bytes for it and its ';', then 32 for its stand-in, whose last byte is 1. No short name has that.
 priv const LONG_SIZE: u64 = 160
 
@@ -624,9 +626,20 @@ priv fn row_after(data: [u8], start: u32, to: u32) -> u32 {
     }
     to
 }
+/// Reads a byte of every cache line, so that the rows are near when the lanes come to them: one stream is easy to foresee for the processor, eight are not.
+@inline(never) @overflow(wrap)
+priv fn read_ahead(data: [u8], from: u32, to: u32) {
+    let x: u8 = 0
+    let i: u32 = from
+    while i < to {
+        x = x | data[i.to_u64()]
+        i += 64
+    }
+    let _ = std.u8.black_box(x)
+}
 /// All rows that start in from..to. There is a '\n' before `from`, and the last row ends before SPAN + TAIL.
 @inline(never) @overflow(wrap)
-priv fn scan(data: [u8], mut tab: [u8], mut long: [u8], mut t: Names, from: u32, to: u32) {
+priv fn scan(data: [u8], mut tab: [u8], mut long: [u8], mut t: Names, from: u32, to: u32, ahead: bool) {
     let next: u32 = from
     let more: bool = true
     for i in 0..8 {
@@ -640,9 +653,11 @@ priv fn scan(data: [u8], mut tab: [u8], mut long: [u8], mut t: Names, from: u32,
                 while t.p[i] < t.end[i] && !t.bad { t.p[i] = one_row(data, mut tab, mut long, mut t, t.p[i].to_u64()) }
                 if t.bad { return }
                 if next < to {
+                    let start: u32 = next
                     t.p[i] = row_after(data, next, to)
                     next = if to - next > PIECE + PIECE / 2 { next + PIECE } else { to }
                     t.end[i] = next
+                    if ahead { read_ahead(data, start, next) }
                     continue
                 }
                 // nothing new: take half of the longest lane
@@ -706,7 +721,7 @@ priv fn flush(mut tab: [u8], mut t: Names) {
 }
 
 @derive(Copy)
-priv struct Input { fd: std.os.BorrowedFd, size: u64, huge_pages: bool }
+priv struct Input { fd: std.os.BorrowedFd, size: u64 }
 @derive(Copy)
 priv struct Total2 { name: u64, len: u64, total: Total }
 /// What a thread found: its names one after another, and their totals.
@@ -717,9 +732,14 @@ priv fn work(input: Input, next_unit: std.sync.Atomic<u64>) -> Found needs { std
     let t: Names = Names { used: [], totals: [], nlong: 0, bits: SMALL, mul: MUL, clashes: 0, rebuilt: false, rounds: 0, before: 0, bad: false, full: false, spare: 0, p: [0u32; 8], end: [0u32; 8] }
     let table: Vec<u8> = Vec.zeroed_u8(ALIGN + TABLE_SIZE)
     let long: Vec<u8> = Vec.zeroed_u8(LONGS * LONG_SIZE)
-    let buffer: Vec<u8> = Vec.zeroed_u8(SPAN + TAIL + PAGE)
-    units(input, next_unit, mut buffer[0..SPAN + TAIL + PAGE], mut table[ALIGN..ALIGN + TABLE_SIZE], mut long[0..LONGS * LONG_SIZE], mut t)?
+    let buffer: Vec<u8> = Vec.zeroed_u8(TO_PAGE + SPAN + TAIL)
+    units(input, next_unit, mut buffer[TO_PAGE..TO_PAGE + SPAN + TAIL], mut table[ALIGN..ALIGN + TABLE_SIZE], mut long[0..LONGS * LONG_SIZE], mut t)?
     found(table[ALIGN..ALIGN + TABLE_SIZE], long, t)
+}
+priv fn fastest(best: [u64; 4]) -> u64 {
+    let way: u64 = 1
+    for i in 2..4 { if best[i] < best[way] { way = i } }
+    way
 }
 /// Takes units of the file until none is left.
 @overflow(wrap)
@@ -727,7 +747,7 @@ priv fn units(input: Input, next_unit: std.sync.Atomic<u64>, mut buffer: [u8], m
     touch_all(mut tab[0..SLOTS + (64u64 << SMALL.to_u64())])
     for i in 0..32 { tab[MASKS + i] = 0xff }
     for i in 0..128 { tab[MASKS128 + i] = 0xff }
-    let best: [u64; 2] = [std.u64.MAX, std.u64.MAX] // shortest time for a unit, each way
+    let best: [u64; 4] = [std.u64.MAX; 4] // shortest time for a unit, each way
     let tried: u64 = 0
     let done: u64 = 0
     while !t.bad && !t.full {
@@ -738,18 +758,17 @@ priv fn units(input: Input, next_unit: std.sync.Atomic<u64>, mut buffer: [u8], m
             copy(mut buffer, mut tab, mut long, mut t, input, from, to)?
             continue
         }
-        // Two ways: mapped or copied. On huge pages mapping always wins. The first unit fills the table and does not count, the next four are tried in turn.
-        let mapped: bool = input.huge_pages || (if tried < 5 { tried & 1 == 0 } else { best[1] < best[0] })
-        let start: u64 = if tried < 5 { std.perf.now_ns() } else { 0 }
-        if mapped {
+        // The first unit fills the table and does not count, in the next six each way is tried twice.
+        let way: u64 = if WAY != 0 { WAY.to_u64() } else if tried < 7 { tried % 3 + 1 } else { fastest(best) }
+        let start: u64 = if tried < 7 { std.perf.now_ns() } else { 0 }
+        if way < 3 {
             let view: std.ReadMap = input.fd.mmap_ro_fd_at(from - PAGE, UNIT + 3 * PAGE)?
-            scan(view.view_of(), mut tab, mut long, mut t, (PAGE - LEAD).to_u32(), (PAGE - LEAD + to - from).to_u32())
+            scan(view.view_of(), mut tab, mut long, mut t, (PAGE - LEAD).to_u32(), (PAGE - LEAD + to - from).to_u32(), way == 2)
             std.ReadMap.close(move view)?
         } else {
             copy(mut buffer, mut tab, mut long, mut t, input, from, to)?
         }
-        if tried < 5 {
-            let way: u64 = if mapped { 1 } else { 0 }
+        if tried < 7 {
             if tried > 0 { best[way] = std.num.min(best[way], std.perf.now_ns() - start) }
             tried += 1
         }
@@ -782,7 +801,7 @@ priv fn copy(mut buffer: [u8], mut tab: [u8], mut long: [u8], mut t: Names, inpu
             for i in n..want { buffer[row - lead + i] = 0 }
             if buffer[row - lead + n - 1] != '\n' { buffer[row - lead + n] = '\n' }
         }
-        scan(buffer, mut tab, mut long, mut t, (row - LEAD).to_u32(), (row - LEAD + to - from).to_u32())
+        scan(buffer, mut tab, mut long, mut t, (row - LEAD).to_u32(), (row - LEAD + to - from).to_u32(), false)
         from += WINDOW
     }
 }
@@ -883,7 +902,7 @@ priv fn solve(path: str) needs { std.os.Libc, std.tasks.Tasks } fails { std.os.E
     let fd: std.os.Fd = std.os.open(path, std.os.O_RDONLY, 0)?
     defer std.os.close_quiet(move fd)
     let st: std.sys.CStat = fd.fstat()?
-    let input: Input = Input { fd: fd.borrow(), size: st.words[6].to_u64(), huge_pages: st.words[7].to_u64() >= 2097152 }
+    let input: Input = Input { fd: fd.borrow(), size: st.words[6].to_u64() }
     // as many threads as processors this process may use, but not more than there are units
     let threads: u64 = std.num.clamp(std.tasks.Tasks.width(), 1, std.num.min(MAX_THREADS, input.size / UNIT + 1))
     let next_unit: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)

@@ -28,9 +28,9 @@ jobs:
     env:
       ROUNDS: 9
       ONLY: >-
-        rows-c rows-rust rows-blood rows-blood-safe rows-blood-safe-unchecked rows-blood-safe-v3
-        rows-rust-safe rows-rust-safe-unchecked rows-rust-safe-v3
-        tah-blood tah-blood-native blood-official austindonisan
+        rows-c rows-rust rows-blood rows-blood-safe rows-blood-safe-mapped rows-blood-safe-ahead
+        rows-blood-safe-copied rows-blood-safe-off16 rows-blood-safe-v3
+        rows-rust-safe rows-rust-safe-off16 rows-rust-safe-v3 tah-blood-native austindonisan
       WANT: EPYC 7763
     steps:
       - uses: actions/checkout@v7

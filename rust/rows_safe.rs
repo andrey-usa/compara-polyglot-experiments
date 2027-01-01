@@ -714,7 +714,9 @@ fn work(input: &Input) -> Result<Found, Error> {
     let tab: &mut Table = (&mut table[start..start + TABLE_SIZE]).try_into().unwrap();
     let mut long = vec![0u8; LONGS * LONG_SIZE];
     let long: &mut Long = (&mut long[..]).try_into().unwrap();
-    let mut buffer = vec![0u8; SPAN + TAIL];
+    let mut buffer = vec![0u8; PAGE + SPAN + TAIL];
+    let start = buffer.as_ptr().align_offset(PAGE); // the same place in a page as in the file
+    let buffer: &mut Data = (&mut buffer[start..start + SPAN + TAIL]).try_into().unwrap();
     touch_all(&mut tab[..SLOTS + (64 << SMALL)]);
     tab[MASKS..MASKS + 32].fill(0xff);
     tab[MASKS128..MASKS128 + 128].fill(0xff);
@@ -770,7 +772,7 @@ fn work(input: &Input) -> Result<Found, Error> {
                     rest[1] = b'\n';
                 }
             }
-            scan((&buffer[..]).try_into().unwrap(), tab, long, &mut t, PAGE - LEAD, PAGE - LEAD + to - from);
+            scan(buffer, tab, long, &mut t, PAGE - LEAD, PAGE - LEAD + to - from);
             if t.bad {
                 return Err(malformed("malformed row"));
             }

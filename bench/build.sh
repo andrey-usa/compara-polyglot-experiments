@@ -56,16 +56,19 @@ blood29() {
   echo "9b79537d6096747979ea1d63d92a14aacd4a041ab8e1b4c6e8e74329ab421083  $SRC/blood29.tgz" | sha256sum -c
   mkdir -p "$SRC/blood29-tc" && tar -xzf "$SRC/blood29.tgz" -C "$SRC/blood29-tc"
 }
-rows_blood_safe() { # name, CPU, whether rows are checked
+rows_blood_safe() { # name, CPU, an edit of the source
   [ -x "$SRC/blood29-tc/blood" ] || blood29
   export BLOOD_CC=$(command -v clang-20 || echo "$CLANG"); echo "with $BLOOD_CC"
   mkdir -p "$SRC/$1" && cp "$ROOT"/blood-safe/*.blood "$SRC/$1/" && cd "$SRC/$1"
-  sed -i "s/^priv const CHECK: bool = true/priv const CHECK: bool = $3/" rows_safe.blood; grep -q "CHECK: bool = $3" rows_safe.blood
+  edit "${3:-}" rows_safe.blood || return 1
   BLOOD_CPU=$2 "$SRC/blood29-tc/blood" build rows_safe.main --release -o "$BIN/$1"
 }
 rows_rust_safe() { # the same; std::simd is not stable yet
-  mkdir -p "$SRC/$1" && sed "s/^const CHECK: bool = true/const CHECK: bool = $3/" "$ROOT/rust/rows_safe.rs" > "$SRC/$1/rows_safe.rs"; grep -q "CHECK: bool = $3" "$SRC/$1/rows_safe.rs"
+  mkdir -p "$SRC/$1" && cp "$ROOT/rust/rows_safe.rs" "$SRC/$1/"; edit "${3:-}" "$SRC/$1/rows_safe.rs" || return 1
   RUSTC_BOOTSTRAP=1 rustc --edition 2021 -C opt-level=3 -C target-cpu=$2 -C panic=abort -C codegen-units=1 -C relocation-model=static "$SRC/$1/rows_safe.rs" -o "$BIN/$1"
+}
+edit() { # an edit that changes nothing is an error
+  [ -z "$1" ] || { cp "$2" "$2.before"; sed -i "$1" "$2"; ! cmp -s "$2" "$2.before" && rm "$2.before"; }
 }
 # the Clang that Blood is fastest with; Odin's build brings it too
 clang20() { command -v clang-20 || { sudo apt-get update -qq; sudo apt-get install -y -qq --no-install-recommends clang-20; }; }
@@ -134,15 +137,23 @@ tah_blood_native() {
 ( get TaH00R/1brc-blood 01d94efd2cecad802a9ca444dcbf0107c07fb9f7 tah ) || echo "FAILED to fetch tah"
 
 "$CLANG" --version | head -1; rustc --version
-( one rows-c rows_c; one rows-rust rows_rust; one rows-rust-safe rows_rust_safe rows-rust-safe native true
-  one rows-rust-safe-unchecked rows_rust_safe rows-rust-safe-unchecked native false; one rows-rust-safe-v3 rows_rust_safe rows-rust-safe-v3 x86-64-v3 true; one austindonisan austindonisan; one tah-c tah_c; one tah-c-native tah_c_native; one tah-rust tah_rust; one tah-rust-native tah_rust_native ) &
+( one rows-c rows_c; one rows-rust rows_rust; one rows-rust-safe rows_rust_safe rows-rust-safe native; one rows-rust-safe-v3 rows_rust_safe rows-rust-safe-v3 x86-64-v3
+  one rows-rust-safe-unchecked rows_rust_safe rows-rust-safe-unchecked native 's/^const CHECK: bool = true/const CHECK: bool = false/'
+  one rows-rust-safe-off16 rows_rust_safe rows-rust-safe-off16 native 's/align_offset(PAGE);/align_offset(PAGE) + 16;/;s/vec!.0u8; PAGE + SPAN/vec![0u8; 2 * PAGE + SPAN/'
+  one austindonisan austindonisan; one tah-c tah_c; one tah-c-native tah_c_native; one tah-rust tah_rust; one tah-rust-native tah_rust_native ) &
 ( one blood-official blood_official; one tah-blood tah_blood; one lehuyduc lehuyduc; one graphicsman graphicsman ) &
 ( one davidhruby davidhruby; one beowolx beowolx; one superioone superioone; one bsayed bsayed ) &
 ( one noahfalk noahfalk ) &
 java_all &
 ( one rows-zig zig; one tah-zig tah_zig; one tah-zig-native tah_zig_native ) &
 ( one rows-odin odin; clang20 > "$LOG/clang20.log" 2>&1 || echo "no clang-20"; one rows-blood rows_blood
-  one rows-blood-safe rows_blood_safe rows-blood-safe native true; one rows-blood-safe-unchecked rows_blood_safe rows-blood-safe-unchecked native false
-  one rows-blood-safe-v3 rows_blood_safe rows-blood-safe-v3 x86-64-v3 true; one rows-blood-before rows_blood_before; one tah-odin tah_odin; one tah-odin-native tah_odin_native; one tah-blood-native tah_blood_native ) &
+  one rows-blood-safe rows_blood_safe rows-blood-safe native; one rows-blood-safe-v3 rows_blood_safe rows-blood-safe-v3 x86-64-v3
+  one rows-blood-safe-unchecked rows_blood_safe rows-blood-safe-unchecked native 's/^priv const CHECK: bool = true/priv const CHECK: bool = false/'
+  # one way to the file only, and copied to an address 16 bytes into a page
+  one rows-blood-safe-mapped rows_blood_safe rows-blood-safe-mapped native 's/^priv const WAY: u32 = 0/priv const WAY: u32 = 1/'
+  one rows-blood-safe-ahead rows_blood_safe rows-blood-safe-ahead native 's/^priv const WAY: u32 = 0/priv const WAY: u32 = 2/'
+  one rows-blood-safe-copied rows_blood_safe rows-blood-safe-copied native 's/^priv const WAY: u32 = 0/priv const WAY: u32 = 3/'
+  one rows-blood-safe-off16 rows_blood_safe rows-blood-safe-off16 native 's/^priv const WAY: u32 = 0/priv const WAY: u32 = 3/;s/^priv const TO_PAGE: u64 = PAGE - 16/priv const TO_PAGE: u64 = 0/'
+  one rows-blood-before rows_blood_before; one tah-odin tah_odin; one tah-odin-native tah_odin_native; one tah-blood-native tah_blood_native ) &
 wait
 ls "$BIN"
