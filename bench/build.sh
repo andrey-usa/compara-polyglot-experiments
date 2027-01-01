@@ -25,19 +25,11 @@ ROOT=$PWD
 rows_c() { "$CLANG" -O3 -march=native -fno-pie -no-pie "$ROOT/c/rows.c" -o "$BIN/rows-c" -lpthread; }
 # variants of one source: name=flags
 VARIANTS="
-c-table=
-c-proc=-DPROC
-c-proc-bcast=-DPROC -DBQ2
-c-loose=-DPROC -DLOOSE=1 -DHV -DBQ2
-c-unit32=-DPROC -DU=32
-c-pop32=-DPROC -DU=32 -DPOP=MAP_POPULATE
-c-win512=-DPROC -DWK=512
-c-win256=-DPROC -DWK=256
-c-win128=-DPROC -DWK=128
-c-map=-DPROC -DWAY=1
-c-copy=-DPROC -DWAY=0
-c-copy256=-DPROC -DWAY=0 -DWK=256
-c-loosecopy256=-DPROC -DLOOSE=1 -DHV -DBQ2 -DWAY=0 -DWK=256
+c-moved=-DBATCH=0
+c-batch8=-DBATCH=8
+c-batch16=-DBATCH=16
+c-batch32=-DBATCH=32
+c-batch64=-DBATCH=64
 "
 variants() { echo "$VARIANTS" | while IFS= read -r l; do [ -z "$l" ] || "$CLANG" -w -O3 -march=native -fno-pie -no-pie ${l#*=} "$ROOT/c/probe.c" -o "$BIN/${l%%=*}" -lpthread || echo "FAILED ${l%%=*}"; done; }
 zig() {
