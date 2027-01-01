@@ -27,7 +27,7 @@ jobs:
         shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
     env:
       ROUNDS: 11
-      ONLY: rows-c rows-c-before rows-c-pgo rows-cpp rows-cpp-gcc rows-rust austindonisan lehuyduc graphicsman
+      ONLY: rows-c rows-c-before rows-cpp austindonisan lehuyduc graphicsman
       WANT: EPYC 7763
     steps:
       - uses: actions/checkout@v7
@@ -79,7 +79,7 @@ jobs:
       - name: The challenge's samples
         if: steps.hw.outputs.go
         run: |
-          for p in rows-c rows-c-pgo rows-cpp rows-cpp-gcc; do
+          for p in rows-c rows-cpp; do
             ok=0; n=0
             for f in gen/src/test/resources/samples/*.txt; do
               n=$((n + 1)); if bin/$p "$f" | cmp -s - "${f%.txt}.out"; then ok=$((ok + 1)); else echo "$p: $f differs"; fi

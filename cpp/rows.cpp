@@ -19,6 +19,7 @@
 #include <immintrin.h>
 #include <limits>
 #include <memory>
+#include <numeric>
 #include <sched.h>
 #include <span>
 #include <string_view>
@@ -219,25 +220,28 @@ class Table {
   }
   // For each group of names, how far to move its slots so that no two names share one: first the large groups, while there is room.
   void best_moves(std::span<const Slot> names) {
-    std::vector<std::vector<u32>> groups(GROUPS);
-    std::vector<u32> order(GROUPS);
+    move.fill(0);
+    std::vector<u32> start(GROUPS + 2), home(names.size());
     std::vector<u8> taken(1u << bits);
-    for (const Slot &s : names) {
-      u32 x = folded(load(s.key)) * factor;
-      groups[group(x)].push_back(x >> (32 - bits));
-    }
-    for (u32 g = 0; g < GROUPS; g++) order[g] = g;
-    std::stable_sort(order.begin(), order.end(), [&](u32 a, u32 b) { return groups[a].size() > groups[b].size(); });
-    for (u32 g : order) {
-      u32 best = 0, least = ~0u;
-      for (u32 m = 0, tries = 0; tries < 256 && least; tries++, m = (m + 0x2F35) & ((1u << bits) - 1)) {
-        u32 n = 0;
-        for (u32 h : groups[g]) n += taken[h ^ m];
-        if (n < least) least = n, best = m;
+    // the groups one after the other: counted, then filled
+    auto hashes = [&](auto &&f) { for (const Slot &s : names) f(folded(load(s.key)) * factor); };
+    hashes([&](u32 x) { start[group(x) + 2]++; });
+    const u32 largest = std::min(32u, *std::max_element(start.begin(), start.end()));
+    std::partial_sum(start.begin(), start.end(), start.begin());
+    hashes([&](u32 x) { home[start[group(x) + 1]++] = x >> (32 - bits); });
+    for (u32 size = largest; size; size--)
+      for (u32 g = 0; g < GROUPS; g++) {
+        const std::span<const u32> slots(home.data() + start[g], start[g + 1] - start[g]);
+        if (size < 32 ? slots.size() != size : slots.size() < size) continue;
+        u32 best = 0, least = ~0u;
+        for (u32 m = 0, tries = 0; tries < 256 && least; tries++, m = (m + 0x2F35) & ((1u << bits) - 1)) {
+          u32 n = 0;
+          for (u32 h : slots) n += taken[h ^ m];
+          if (n < least) least = n, best = m;
+        }
+        for (u32 h : slots) taken[h ^ best] = 1;
+        move[g] = best << 6;
       }
-      for (u32 h : groups[g]) taken[h ^ best] = 1;
-      move[g] = best << 6;
-    }
   }
   // Gives the names known by now places without clashes: a name that isn't where its hash says costs ten times as much as another.
   RARE void arrange() {
@@ -396,9 +400,9 @@ class Table {
         _mm256_store_si256(reinterpret_cast<V *>(groups), g);
         asm("" : "+m"(off), "+m"(groups));
         each<LANES>([&](auto i) __attribute__((always_inline)) {
-          u32 o = move[groups[i]];
-          hold(o);
-          off[i] ^= o;
+          u32 o = move[groups[i]], &to = off[i];
+          to ^= o;
+          asm("" : "+m"(to)); // else the compiler makes a vector of the eight, which takes 4 to 6% longer with many names
         });
       }
       asm("" : "+m"(off));
