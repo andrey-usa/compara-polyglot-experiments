@@ -2,6 +2,19 @@
 import json, os, sys
 B, T = os.path.abspath(sys.argv[1]), sys.argv[2]
 C = [
+    ("c-table", "c", ["{b}", "{data}"]),
+    ("c-proc", "c", ["{b}", "{data}"]),
+    ("c-proc-bcast", "c", ["{b}", "{data}"]),
+    ("c-loose", "c", ["{b}", "{data}"]),
+    ("c-unit32", "c", ["{b}", "{data}"]),
+    ("c-pop32", "c", ["{b}", "{data}"]),
+    ("c-win512", "c", ["{b}", "{data}"]),
+    ("c-win256", "c", ["{b}", "{data}"]),
+    ("c-win128", "c", ["{b}", "{data}"]),
+    ("c-map", "c", ["{b}", "{data}"]),
+    ("c-copy", "c", ["{b}", "{data}"]),
+    ("c-copy256", "c", ["{b}", "{data}"]),
+    ("c-loosecopy256", "c", ["{b}", "{data}"]),
     ("rows-c",         "c",     ["{b}", "{data}"]),
     ("rows-rust",      "rust",  ["{b}", "{data}"]),
     ("rows-zig",       "zig",   ["{b}", "{data}"]),
@@ -51,4 +64,4 @@ out = [{"name": n, "lang": l, "argv": [a.replace("{b}", f"{B}/{n}") for a in arg
 java = {"name": "winner", "lang": "java", "timed": False,
         "argv": [os.environ["JAVA_HOME_21_X64"] + "/bin/java", "-Dstdout.encoding=UTF-8", "--enable-preview", "-cp", os.path.abspath("classes"),
                  "dev.morling.onebrc.CalculateAverage_thomaswue", "--worker"]}
-print(json.dumps({"reference": "winner", "base": "austindonisan", "contenders": [java] + out}, indent=1))
+print(json.dumps({"reference": "winner", "base": "rows-c", "contenders": [java] + out}, indent=1))
