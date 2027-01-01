@@ -243,7 +243,7 @@ class Table {
         move[g] = best << 6;
       }
   }
-  // Gives the names known by now places without clashes: a name that isn't where its hash says costs ten times as much as another.
+  // Gives the names known by now places without clashes: a name that isn't where its hash says costs far more than another.
   RARE void arrange() {
     std::vector<Slot> old;
     old.reserve(used.size());

@@ -207,7 +207,7 @@ static u32 *best_moves(const V *key, u32 n, u32 bits, u32 f) {
   free(start), free(at), free(taken);
   return move;
 }
-// Gives the names known by now places without clashes: a name that isn't where its hash says costs ten times as much as another.
+// Gives the names known by now places without clashes: a name that isn't where its hash says costs far more than another.
 APART __attribute__((cold)) void arrange(Table *t) {
   u32 n = t->n;
   Slot *old = aligned_alloc(64, n * sizeof(Slot));
