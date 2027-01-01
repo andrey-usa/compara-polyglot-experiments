@@ -2,11 +2,10 @@
 import json, os, sys
 B, T = os.path.abspath(sys.argv[1]), sys.argv[2]
 C = [
-    ("c-moved", "c", ["{b}", "{data}"]),
-    ("c-batch8", "c", ["{b}", "{data}"]),
-    ("c-batch16", "c", ["{b}", "{data}"]),
-    ("c-batch32", "c", ["{b}", "{data}"]),
-    ("c-batch64", "c", ["{b}", "{data}"]),
+    ("rows-c-before", "c", ["{b}", "{data}"]),
+    ("rows-c-pgo", "c", ["{b}", "{data}"]),
+    ("rows-cpp", "c", ["{b}", "{data}"]),
+    ("rows-cpp-gcc", "c", ["{b}", "{data}"]),
     ("rows-c",         "c",     ["{b}", "{data}"]),
     ("rows-rust",      "rust",  ["{b}", "{data}"]),
     ("rows-zig",       "zig",   ["{b}", "{data}"]),
@@ -56,4 +55,4 @@ out = [{"name": n, "lang": l, "argv": [a.replace("{b}", f"{B}/{n}") for a in arg
 java = {"name": "winner", "lang": "java", "timed": False,
         "argv": [os.environ["JAVA_HOME_21_X64"] + "/bin/java", "-Dstdout.encoding=UTF-8", "--enable-preview", "-cp", os.path.abspath("classes"),
                  "dev.morling.onebrc.CalculateAverage_thomaswue", "--worker"]}
-print(json.dumps({"reference": "winner", "base": "rows-c", "contenders": [java] + out}, indent=1))
+print(json.dumps({"reference": "winner", "base": "austindonisan", "contenders": [java] + out}, indent=1))

@@ -23,15 +23,18 @@ one() { # `set -e` has no effect inside a && or || list, so the status is read a
 
 ROOT=$PWD
 rows_c() { "$CLANG" -O3 -march=native -fno-pie -no-pie "$ROOT/c/rows.c" -o "$BIN/rows-c" -lpthread; }
-# variants of one source: name=flags
-VARIANTS="
-c-moved=-DBATCH=0
-c-batch8=-DBATCH=8
-c-batch16=-DBATCH=16
-c-batch32=-DBATCH=32
-c-batch64=-DBATCH=64
-"
-variants() { echo "$VARIANTS" | while IFS= read -r l; do [ -z "$l" ] || "$CLANG" -w -O3 -march=native -fno-pie -no-pie ${l#*=} "$ROOT/c/probe.c" -o "$BIN/${l%%=*}" -lpthread || echo "FAILED ${l%%=*}"; done; }
+rows_c_before() { "$CLANG" -O3 -march=native -fno-pie -no-pie "$ROOT/bench/rows_before.c" -o "$BIN/rows-c-before" -lpthread; }
+# the same source, with a profile of its own from 2 M rows
+rows_c_pgo() {
+  local d="$SRC/pgo" f="-O3 -march=native -fno-pie -no-pie -Wno-everything"; mkdir -p "$d"
+  python3 -c 'import random; r = random.Random(1); n = ["".join(r.choices("abcdefghijklmnopqrstuvwxyz ", k=r.randint(3, 20))) for _ in range(413)]; print("\n".join("%s;%.1f" % (r.choice(n), r.gauss(15, 12)) for _ in range(2000000)))' > "$d/train.txt"
+  sed 's/_exit(0)/exit(0)/' "$ROOT/c/rows.c" > "$d/rows.c"
+  "$CLANG" $f -fprofile-generate="$d/raw" "$d/rows.c" -o "$d/train" -lpthread; "$d/train" "$d/train.txt" > /dev/null
+  "$(dirname "$(readlink -f "$CLANG")")/llvm-profdata" merge -o "$d/rows.profdata" "$d/raw"
+  "$CLANG" $f -fprofile-use="$d/rows.profdata" "$d/rows.c" -o "$BIN/rows-c-pgo" -lpthread
+}
+rows_cpp() { "${CLANG/clang/clang++}" -std=c++20 -O3 -march=native -fno-pie -no-pie -static-libstdc++ -static-libgcc "$ROOT/cpp/rows.cpp" -o "$BIN/rows-cpp" -lpthread; }
+rows_cpp_gcc() { g++ -std=c++20 -O3 -march=native -ffp-contract=off -fno-pie -no-pie -static-libstdc++ -static-libgcc "$ROOT/cpp/rows.cpp" -o "$BIN/rows-cpp-gcc" -lpthread; }
 zig() {
   curl -fsSL --retry 3 -o "$SRC/zig.tar.xz" https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz
   echo "3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a  $SRC/zig.tar.xz" | sha256sum -c
@@ -146,7 +149,7 @@ tah_blood_native() {
 ( get TaH00R/1brc-blood 01d94efd2cecad802a9ca444dcbf0107c07fb9f7 tah ) || echo "FAILED to fetch tah"
 
 "$CLANG" --version | head -1; rustc --version
-( one rows-c rows_c; one variants variants; one rows-rust rows_rust; one rows-rust-safe rows_rust_safe rows-rust-safe native; one rows-rust-safe-v3 rows_rust_safe rows-rust-safe-v3 x86-64-v3
+( one rows-c rows_c; one rows-c-before rows_c_before; one rows-c-pgo rows_c_pgo; one rows-cpp rows_cpp; one rows-cpp-gcc rows_cpp_gcc; one rows-rust rows_rust; one rows-rust-safe rows_rust_safe rows-rust-safe native; one rows-rust-safe-v3 rows_rust_safe rows-rust-safe-v3 x86-64-v3
   one rows-rust-safe-unchecked rows_rust_safe rows-rust-safe-unchecked native 's/^const CHECK: bool = true/const CHECK: bool = false/'
   one rows-rust-safe-off16 rows_rust_safe rows-rust-safe-off16 native 's/align_offset(PAGE);/align_offset(PAGE) + 16;/;s/vec!.0u8; PAGE + SPAN/vec![0u8; 2 * PAGE + SPAN/'
   one austindonisan austindonisan; one tah-c tah_c; one tah-c-native tah_c_native; one tah-rust tah_rust; one tah-rust-native tah_rust_native ) &

@@ -32,26 +32,21 @@ typedef __m128i X;
 #define unlikely(x) __builtin_expect(!!(x), 0)
 
 enum {
-  SMALL = 15,    // log2 of the slots,
-  LARGE = 17,    // and of more than
-  MANY = 11000,  // so many names
-  FEW = 600,     // up to so many, a good factor for the hash is enough to keep them apart
-  GROUPS = 4096, // and more are moved in so many groups
-  LONG_BITS = 16,
+  SMALL = 17,  // log2 of the slots at first,
+  LARGE = 20,  // and once there are more than
+  MANY = 1500, // so many names: fewer clashes
+  LONG_BITS = 14,
   LONGS = 1 << LONG_BITS,
   MAX_NAMES = 40000,
   UNIT = 8 << 20,   // what a thread takes from the file at a time,
   WINDOW = 1 << 20, // and what it copies of that at a time
   HUGE = 2 << 20,
   AHEAD = 384, // how far to prefetch in a mapped file: the table's cache misses make the processor's own prefetching lose its way
-#ifndef BATCH
-#define BATCH 16
-#endif
   PIECE = 70000, // what a lane gets at a time; no power of two, or the lanes would compete for the same cache sets
   SUM_BITS = 36,
   BIAS = 1000, // keeps the sums above zero
 };
-#define MUL 0x9E3779B1u // the first factor
+#define MUL 0x9E3779B1u
 
 typedef struct {
   u64 sum; // count << 36 | sum of (t + 1000)
@@ -63,7 +58,7 @@ typedef struct {
   Acc acc[2]; // lanes 0, 2, 4, 6 use the first and 1, 3, 5, 7 the second, so two rows of one station can be added at once
 } Slot;
 typedef struct {
-  u8 name[128]; // with zeros after its end; all zeros: a free entry
+  u8 name[128], key[32];
 } Long;
 typedef struct {
   u64 n;
@@ -73,9 +68,7 @@ typedef struct {
 typedef struct {
   u8 *base;
   Long *longs;
-  u32 n, nlong, bits, factor;
-  u32 *move;            // what is added to the slots of each group of names (by exclusive or); 0: nothing is
-  u32 clashes, patience; // rows that were not where their hash says, since the last arrangement, and how many are put up with
+  u32 n, nlong, bits;
   u32 *used;
   Total *totals;
   const u8 *p[8], *end[8];
@@ -141,16 +134,11 @@ static u32 elsewhere(V k) {
   for (int i = 0; i < 32; i += 8) h = (h ^ word(b + i)) * 0x9E3779B97F4A7C15, h ^= h >> 32;
   return h;
 }
-INLINE u32 folded(V k) {
-  X q = _mm256_castsi256_si128(k);
-  u64 w = _mm_cvtsi128_si64(q) ^ _mm_extract_epi64(q, 1);
-  return (u32)w ^ (u32)(w >> 32) << 5;
-}
-INLINE u32 group(u32 x) { return (x ^ x >> 15) & (GROUPS - 1); }
 // The offset of the slot of this key; a new key gets one.
 APART u32 find(Table *t, V k) {
-  u32 mask = ((1u << t->bits) - 1) << 6, x = folded(k) * t->factor, h = x >> (26 - t->bits) & mask;
-  if (t->move) h ^= t->move[group(x)];
+  X q = _mm256_castsi256_si128(k);
+  u64 w = _mm_cvtsi128_si64(q) ^ _mm_extract_epi64(q, 1);
+  u32 mask = ((1u << t->bits) - 1) << 6, h = ((u32)w ^ (u32)(w >> 32) << 5) * MUL >> (26 - t->bits) & mask;
   for (int tries = 1;; h = tries++ == 8 ? elsewhere(k) & mask : (h + 64) & mask) {
     Slot *s = (Slot *)(t->base + h);
     V key = _mm256_load_si256((V *)s->key);
@@ -164,72 +152,29 @@ APART u32 find(Table *t, V k) {
     return h;
   }
 }
-// The factor that puts the fewest of these names in the slot of another.
-static u32 best_factor(const V *key, u32 n, u32 bits) {
-  u8 *taken = malloc(1 << bits);
-  u32 best = MUL, least = ~0u, f = MUL;
-  for (int tries = 0; tries < 100 && least; tries++, f = f * 0x915F77F5u | 1) {
-    u32 clashes = 0;
-    memset(taken, 0, 1 << bits);
-    for (u32 i = 0; i < n && clashes < least; i++) clashes += taken[folded(key[i]) * f >> (32 - bits)]++ > 0;
-    if (clashes < least) least = clashes, best = f;
-  }
-  free(taken);
-  return best;
-}
-// For each group of names, how far to move its slots so that no two names share one: first the large groups, while there is room.
-static u32 *best_moves(const V *key, u32 n, u32 bits, u32 f) {
-  static __thread u32 move[GROUPS] __attribute__((aligned(64)));
-  u32 *start = calloc(GROUPS + 2, 4), *at = malloc(n * 4), largest = 0;
-  u8 *taken = calloc(1 << bits, 1);
-  for (u32 i = 0; i < n; i++) start[group(folded(key[i]) * f) + 2]++;
-  for (u32 g = 2; g < GROUPS + 2; g++) {
-    if (start[g] > largest) largest = start[g];
-    start[g] += start[g - 1];
-  }
-  for (u32 i = 0; i < n; i++) {
-    u32 x = folded(key[i]) * f;
-    at[start[group(x) + 1]++] = x >> (32 - bits);
-  }
-  for (u32 size = largest; size; size--)
-    for (u32 g = 0; g < GROUPS; g++) {
-      u32 a = start[g], b = start[g + 1], best = 0, least = ~0u;
-      if (b - a != size) continue;
-      for (u32 m = 0, tries = 0; tries < 256 && least; tries++, m = (m + 0x2F35) & ((1u << bits) - 1)) {
-        u32 clashes = 0;
-        for (u32 i = a; i < b; i++) clashes += taken[at[i] ^ m];
-        if (clashes < least) least = clashes, best = m;
-      }
-      for (u32 i = a; i < b; i++) taken[at[i] ^ best] = 1;
-      move[g] = best << 6;
-    }
-  free(start), free(at), free(taken);
-  return move;
-}
-// Gives the names known by now places without clashes: a name that isn't where its hash says costs ten times as much as another.
-APART __attribute__((cold)) void arrange(Table *t) {
+APART void grow(Table *t) {
   u32 n = t->n;
-  Slot *old = aligned_alloc(64, n * sizeof(Slot));
-  V *key = aligned_alloc(64, n * sizeof(Slot));
+  Slot *old = malloc(n * sizeof(Slot));
   Total *totals = malloc(n * sizeof(Total));
   memcpy(totals, t->totals, n * sizeof(Total));
   for (u32 i = 0; i < n; i++) {
     Slot *s = (Slot *)(t->base + t->used[i]);
-    old[i] = *s;
-    key[i] = load(s->key);
+    memcpy(&old[i], s, sizeof(Slot));
     memset(s, 0, sizeof(Slot));
   }
-  t->bits = n > MANY ? LARGE : SMALL;
-  t->factor = n > FEW ? MUL : best_factor(key, n, t->bits);
-  t->move = n > FEW ? best_moves(key, n, t->bits, t->factor) : 0;
+  t->bits = LARGE;
   t->n = 0;
-  for (u32 i = 0; i < n; i++) memcpy(((Slot *)(t->base + find(t, key[i])))->acc, old[i].acc, sizeof old[i].acc);
+  for (u32 i = 0; i < n; i++) memcpy(((Slot *)(t->base + find(t, load(old[i].key))))->acc, old[i].acc, sizeof old[i].acc);
   memcpy(t->totals, totals, n * sizeof(Total));
-  free(old), free(key), free(totals);
+  free(old), free(totals);
 }
-APART __attribute__((cold)) void new_long(Table *t, Long *s, const u8 *p, u32 n) {
-  if (++t->nlong == LONGS / 2) fail("too many names");
+APART __attribute__((cold)) void new_long(Table *t, Long *s, const u8 *p, u32 n, u64 hash) {
+  if (++t->nlong == LONGS) fail("too many names");
+  u32 i = s - t->longs;
   memcpy(s->name, p, n);
+  memcpy(s->key, &hash, 8);
+  memcpy(s->key + 8, &i, 4);
+  s->key[31] = 1;
 }
 // Another place for a long name whose first 16 and last 8 bytes many names share: from all of its bytes.
 APART __attribute__((cold)) u32 elsewhere_long(V r, V b, V c, V d) {
@@ -250,18 +195,14 @@ INLINE V long_row(Table *t, const u8 *p, V r, u32 *e) {
   u64 hash = ((word(p) * K ^ word(p + 8)) * K ^ word(p + n - 8)) * K;
   for (u32 i = hash >> (64 - LONG_BITS), tries = 1;; i = tries++ == 8 ? elsewhere_long(r, b, c, d) : (i + 1) & (LONGS - 1)) {
     Long *s = &t->longs[i];
-    // The second half of the entry is looked at only for a name that has one, which spares a cache miss: else an entry that is the same so far has ended, too.
-    const u8 *rest = __builtin_unpredictable(n < 64) ? FIRST128 + 128 : s->name + 64;
-    HOLD(rest);
     V x = _mm256_or_si256(_mm256_xor_si256(load(s->name), r), _mm256_xor_si256(load(s->name + 32), b));
-    V y = _mm256_or_si256(_mm256_xor_si256(load(rest), c), _mm256_xor_si256(load(rest + 32), d));
+    V y = _mm256_or_si256(_mm256_xor_si256(load(s->name + 64), c), _mm256_xor_si256(load(s->name + 96), d));
     x = _mm256_or_si256(x, y);
     if (unlikely(!_mm256_testz_si256(x, x))) {
-      if (word(s->name)) continue;
-      new_long(t, s, p, n);
+      if (s->key[31]) continue;
+      new_long(t, s, p, n, hash);
     }
-    // made here and not kept in the entry, so that nothing has to wait for it
-    return _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_insert_epi32(_mm_cvtsi64_si128(hash), i, 2)), _mm_insert_epi8(_mm_setzero_si128(), 1, 15), 1);
+    return load(s->key);
   }
 }
 APART V key_at(Table *t, const u8 *p, u32 *e) {
@@ -293,7 +234,6 @@ INLINE const u8 *row_before(const u8 *p) {
 // Some name of the round is not where its hash says. The rows are `back` rows before p.
 APART void lookup(Table *t, const u8 *const *p, int back, u32 *off) {
   u32 todo = 0, is_long = 0, e;
-  t->clashes++;
   const u8 *q[8];
   V k[8];
   for (int i = 0; i < 8; i++) {
@@ -314,12 +254,12 @@ APART void lookup(Table *t, const u8 *const *p, int back, u32 *off) {
 }
 
 // Rounds of eight rows, one per lane; every lane has at least 32 * rounds bytes left.
-INLINE void rounds_of_eight(Table *t, i32 rounds, const int fetch, const int moved) {
+INLINE void rounds_of_eight(Table *t, i32 rounds, const int fetch) {
   u8 *const base = t->base;
-  u32 off[8] __attribute__((aligned(32))), groups[8] __attribute__((aligned(32)));
+  u32 off[8] __attribute__((aligned(32)));
   const u8 *p0 = t->p[0], *p1 = t->p[1], *p2 = t->p[2], *p3 = t->p[3], *p4 = t->p[4], *p5 = t->p[5], *p6 = t->p[6], *p7 = t->p[7];
   const u8 *const table = FIRST + 32; // without PIE its address is a constant and takes no register
-  const V factor = _mm256_set1_epi32(t->factor), shift = _mm256_set1_epi32(26 - t->bits), mask = _mm256_set1_epi32(((1u << t->bits) - 1) << 6);
+  const V shift = _mm256_set1_epi32(26 - t->bits), mask = _mm256_set1_epi32(((1u << t->bits) - 1) << 6);
   V k0, k1, k2, k3, k4, k5, k6, k7, x, d;
 
 #define ALL (const u8 *[8]){p0, p1, p2, p3, p4, p5, p6, p7}
@@ -373,19 +313,8 @@ INLINE void rounds_of_eight(Table *t, i32 rounds, const int fetch, const int mov
     // the hash of the names, as the offsets of their slots
     V a = fold(k0, k2, k1, k3), b = fold(k4, k6, k5, k7);
     V h = _mm256_xor_si256(DWORDS(a, b, 0x88), _mm256_slli_epi32(DWORDS(a, b, 0xdd), 5));
-    h = _mm256_mullo_epi32(h, factor);
-    V g = _mm256_and_si256(_mm256_xor_si256(h, _mm256_srli_epi32(h, 15)), _mm256_set1_epi32(GROUPS - 1));
-    h = _mm256_and_si256(_mm256_srlv_epi32(h, shift), mask);
+    h = _mm256_and_si256(_mm256_srlv_epi32(_mm256_mullo_epi32(h, _mm256_set1_epi32(MUL)), shift), mask);
     _mm256_store_si256((V *)off, h);
-    if (moved) {
-      _mm256_store_si256((V *)groups, g);
-      __asm__("" : "+m"(off), "+m"(groups));
-      for (int i = 0; i < 8; i++) {
-        u32 o = t->move[groups[i]];
-        HOLD(o);
-        off[i] ^= o;
-      }
-    }
     __asm__("" : "+m"(off));
 
     // The temperatures, from the eight bytes before the end of the row: lo = .. .. .. c0, hi = c1 c2 '.' c4.
@@ -411,71 +340,8 @@ INLINE void rounds_of_eight(Table *t, i32 rounds, const int fetch, const int mov
   ADD
   memcpy(t->p, ALL, sizeof t->p);
 }
-// The same with many names, whose slots are not in the nearest cache: a few rounds are prepared and their slots fetched, then added.
-typedef struct {
-  V k[8], x;
-  u32 off[8];
-} Round;
-INLINE void rounds_ahead(Table *t, i32 rounds, const int fetch) {
-  u8 *const base = t->base;
-  const u32 *const move = t->move;
-  const u8 *p0 = t->p[0], *p1 = t->p[1], *p2 = t->p[2], *p3 = t->p[3], *p4 = t->p[4], *p5 = t->p[5], *p6 = t->p[6], *p7 = t->p[7];
-  const u8 *const table = FIRST + 32;
-  const V factor = _mm256_set1_epi32(t->factor), shift = _mm256_set1_epi32(26 - t->bits), mask = _mm256_set1_epi32(((1u << t->bits) - 1) << 6);
-  Round all[BATCH ? BATCH : 1];
-  while (rounds > 0) {
-    Round *last = all;
-    for (; last < all + BATCH && rounds > 0; last++, rounds--) {
-      V k0, k1, k2, k3, k4, k5, k6, k7, x;
-      u32 *const off = last->off, groups[8] __attribute__((aligned(32)));
-      SPLIT(0) SPLIT(1) SPLIT(2) SPLIT(3) SPLIT(4) SPLIT(5) SPLIT(6) SPLIT(7)
-      last->k[0] = k0, last->k[1] = k1, last->k[2] = k2, last->k[3] = k3, last->k[4] = k4, last->k[5] = k5, last->k[6] = k6, last->k[7] = k7;
-      V a = fold(k0, k2, k1, k3), b = fold(k4, k6, k5, k7);
-      V h = _mm256_xor_si256(DWORDS(a, b, 0x88), _mm256_slli_epi32(DWORDS(a, b, 0xdd), 5));
-      h = _mm256_mullo_epi32(h, factor);
-      _mm256_store_si256((V *)groups, _mm256_and_si256(_mm256_xor_si256(h, _mm256_srli_epi32(h, 15)), _mm256_set1_epi32(GROUPS - 1)));
-      _mm256_store_si256((V *)off, _mm256_and_si256(_mm256_srlv_epi32(h, shift), mask));
-      __asm__("" : "+m"(groups), "+m"(last->off));
-      for (int i = 0; i < 8; i++) {
-        u32 o = move[groups[i]] ^ off[i];
-        HOLD(o);
-        off[i] = o;
-        _mm_prefetch(base + o, 3);
-      }
-    // The temperatures, from the eight bytes before the end of the row: lo = .. .. .. c0, hi = c1 c2 '.' c4.
-    // c1 is a digit, or '-' (then c0 is ';'), or ';' (then c0 belongs to the name).
-    a = quads(p0 - 9, p2 - 9, p1 - 9, p3 - 9), b = quads(p4 - 9, p6 - 9, p5 - 9, p7 - 9);
-    V lo = DWORDS(a, b, 0x88), hi = DWORDS(a, b, 0xdd);
-    // the sign: c0 as it is, or ';' turned into '-', or a byte that no name ends with
-    V s = _mm256_broadcastsi128_si256(_mm_setr_epi8(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, -1, 0, '-' ^ ';', 0, 0));
-    s = _mm256_cmpeq_epi32(_mm256_xor_si256(_mm256_shuffle_epi8(s, hi), _mm256_srli_epi32(lo, 24)), _mm256_set1_epi32('-'));
-    V v = _mm256_broadcastsi128_si256(_mm_setr_epi8(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 0, 0, 0, 0, 0, 0));
-    v = _mm256_maddubs_epi16(_mm256_shuffle_epi8(v, hi), _mm256_set1_epi32(0x01000a64));
-    v = _mm256_madd_epi16(v, _mm256_or_si256(s, _mm256_set1_epi16(1)));
-    x = _mm256_add_epi32(v, _mm256_set1_epi32(BIAS));
-
-      last->x = x;
-    }
-    for (Round *r = all; r < last; r++) {
-      u32 *const off = r->off;
-      V d = _mm256_setzero_si256(), x = r->x;
-#define DIFFERS_HERE(i) d = _mm256_or_si256(d, _mm256_xor_si256(r->k[i], _mm256_load_si256((V *)(base + OFF(i)))));
-      DIFFERS_HERE(0) DIFFERS_HERE(1) DIFFERS_HERE(2) DIFFERS_HERE(3) DIFFERS_HERE(4) DIFFERS_HERE(5) DIFFERS_HERE(6) DIFFERS_HERE(7)
-      if (unlikely(!_mm256_testz_si256(d, d))) {
-        t->clashes++;
-        for (int i = 0; i < 8; i++) if (!same(r->k[i], load(base + off[AT(i)]))) off[AT(i)] = find(t, r->k[i]);
-      }
-      ADD
-    }
-  }
-  memcpy(t->p, ALL, sizeof t->p);
-}
-APART void run(Table *t, i32 rounds) { rounds_of_eight(t, rounds, 0, 0); }
-APART void run_fetching(Table *t, i32 rounds) { rounds_of_eight(t, rounds, 1, 0); }
-APART void run_moved(Table *t, i32 rounds) { rounds_of_eight(t, rounds, 0, 1); }
-APART void run_moved_fetching(Table *t, i32 rounds) { rounds_of_eight(t, rounds, 1, 1); }
-APART void run_ahead(Table *t, i32 rounds) { rounds_ahead(t, rounds, 0); }
-APART void run_ahead_fetching(Table *t, i32 rounds) { rounds_ahead(t, rounds, 1); }
+APART void run(Table *t, i32 rounds) { rounds_of_eight(t, rounds, 0); }
+APART void run_fetching(Table *t, i32 rounds) { rounds_of_eight(t, rounds, 1); }
 
 // The first row that starts at p or later, or `to`: the last row may lack its '\n'.
 INLINE const u8 *row_after(const u8 *p, const u8 *to) {
@@ -507,8 +373,8 @@ APART void scan(Table *t, int fetch, const u8 *from, const u8 *to) {
     }
     i64 least = LEFT(0);
     for (int i = 1; i < 8; i++) if (LEFT(i) < least) least = LEFT(i);
-    (t->move ? BATCH ? fetch ? run_ahead_fetching : run_ahead : fetch ? run_moved_fetching : run_moved : fetch ? run_fetching : run)(t, least / 32);
-    if (t->clashes > t->patience) arrange(t), t->clashes = 0, t->patience *= 2;
+    (fetch ? run_fetching : run)(t, least / 32);
+    if (t->bits == SMALL && t->n > MANY) grow(t);
   }
 rest:
   for (int i = 0; i < 8; i++) while (p[i] < end[i]) p[i] = one_row(t, p[i]);
@@ -567,7 +433,7 @@ static void *work(void *arg) {
   t->base = reserve(bytes, 0);
   madvise(t->base, bytes, MADV_HUGEPAGE);
   t->longs = (Long *)(t->base + slots);
-  t->bits = SMALL, t->factor = MUL, t->patience = 500;
+  t->bits = SMALL;
   t->used = malloc(MAX_NAMES * sizeof *t->used);
   t->totals = malloc(MAX_NAMES * sizeof *t->totals);
   u8 *m = reserve(UNIT + HUGE, HUGE), *b = reserve(2 * HUGE, 0);
