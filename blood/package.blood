@@ -1,0 +1,1 @@
+Package { name: "rows", ffi: Ffi { symbols: ["mmap", "madvise", "pread", "write", "_exit", "llvm.prefetch.p0", "llvm.expect.i32"] } }

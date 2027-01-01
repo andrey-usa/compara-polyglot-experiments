@@ -1,0 +1,8 @@
+{
+  "foreign": {
+    "downcalls": [
+      { "returnType": "jlong", "parameterTypes": ["jlong", "jlong", "jint", "jint", "jint", "jlong"] },
+      { "returnType": "jint", "parameterTypes": ["jlong", "jlong", "jint"] }
+    ]
+  }
+}

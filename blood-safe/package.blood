@@ -1,0 +1,1 @@
+Package { name: "rows_safe", ffi: Ffi {} }

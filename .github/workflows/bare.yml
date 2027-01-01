@@ -1,0 +1,26 @@
+name: bare
+
+# The official evaluation on a system with nothing installed, as on a freshly rented server.
+# Few rows: this checks that the script gets through, not how fast anything is.
+
+on:
+  push:
+    branches: [experiment-208]
+    paths: [official/**, bench/build.sh, c/**, rust/**, zig/**, odin/**, blood/**, .github/workflows/bare.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  bare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ["ubuntu:24.04", "ubuntu:26.04"]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: docker run --rm --privileged -v "$PWD:/kit" -w /kit -e ROWS=10000000 -e CPUS=0-3 -e KEEP_SMT=1 -e RAM=/mnt/1brc ${{ matrix.image }} official/run.sh

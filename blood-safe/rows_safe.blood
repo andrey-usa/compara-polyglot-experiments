@@ -1,0 +1,912 @@
+/// One Billion Row Challenge in safe Blood: no `std.Unsafe` and no foreign functions. Lowest, mean and highest temperature of every station.
+/// usage: rows_safe FILE        build: BLOOD_CPU=native blood build rows_safe.main --release -o rows-safe   (Blood 0.0.29; needs AVX2 and BMI)
+/// Every row has to be a name of 1 to 100 bytes, ';', a number like 1.2, -1.2, 12.3 or -12.3, and a line end, which only the last row may lack.
+/// Anything else ends the program with exit code 2. Whether names are valid UTF-8 is not checked. The file must not change while it is read.
+///
+/// The design of rows.blood. Eight cursors ("lanes") walk through eight pieces of the input, and every round takes one row from each: their names
+/// are hashed, their numbers read and checked and their sums updated in one go, with AVX2. The stages of neighbouring rounds overlap, so that a value
+/// has arrived by the time it is needed. There are two ways to get at the file, copying and mapping; the program tries both and keeps the faster.
+///
+/// How it stays fast without Unsafe: every index in the main loop is masked with a constant, and the slices there are cut to a constant length. So
+/// the compiler drops the bounds checks, and what is left of them is one `and` for each place in the input or in the table.
+namespace rows_safe
+
+priv const CHECK: bool = true // off only to measure what the checking costs
+// The slots, as log2 of their number. SMALL at first. Once there are more than MANY names, DENSE: few enough pages for the processor to know where they
+// all are, and no clashes, thanks to a second table, which costs some instructions. For more names than fit there, LARGE.
+priv const SMALL: u32 = 17
+priv const MANY: u64 = 1500
+priv const DENSE: u32 = 15
+priv const DENSE_MAX: u64 = 16384
+priv const LARGE: u32 = 20
+priv const LONG_BITS: u64 = 14
+priv const LONGS: u64 = 16384
+priv const MAX_NAMES: u64 = 40000
+priv const WINDOW: u64 = 1048576 // what a thread copies at a time
+priv const PIECE: u32 = 70000 // what a lane gets at a time; no power of two, or the lanes would compete for the same cache sets
+priv const SUM_BITS: u64 = 36
+priv const BIAS: i32 = 1000 // keeps the sums above zero
+priv const MUL: u32 = 0x9E37_79B1
+priv const K: u64 = 0x9E37_79B9_7F4A_7C15
+priv const MAX_THREADS: u64 = 128
+priv const NAME_MAX: u64 = 100
+
+// Places in the input are distances p < SPAN from the eighth byte of a slice, and the slice goes on for at least TAIL bytes after SPAN.
+// So the eight bytes before a row can be read without another check.
+priv const LEAD: u64 = 8
+priv const SPAN: u64 = 8388608
+priv const IN_SPAN: u32 = 8388607
+priv const TAIL: u64 = 512
+priv const PAGE: u64 = 4096
+priv const UNIT: u64 = SPAN - 2 * PAGE // what a thread takes from the file at a time. It begins PAGE into the slice, and its last row ends before SPAN
+
+// The table: first MASKS + (n ^ 31), which keeps the first n + 1 of 32 bytes, and MASKS128 + (n ^ 127) for the first n + 1 of 128.
+// Then the slots: 32 bytes for a name of up to 27 bytes with its ';', or for the stand-in of a longer one, and two accumulators of 16.
+// Lanes 0, 2, 4, 6 use the first and 1, 3, 5, 7 the second, so two rows of one station can be added at once.
+// An accumulator: count << 36 | sum of (t + 1000) in eight bytes, then the lowest of t + 1000 and of -(t + 1000) in four each.
+priv const MASKS: u64 = 0
+priv const MASKS128: u64 = 64
+priv const MOVES: u64 = 512 // for DENSE: what to xor to the offset of a slot, chosen by other bits of the hash, 4096 times four bytes
+priv const IN_MOVES: u32 = 4095 << 2
+priv const SLOTS: u64 = 512 + 16384
+priv const IN_SLOTS: u32 = ((1 << 20) - 1) << 6
+priv const TABLE_SIZE: u64 = SLOTS + (64 << 20)
+priv const ALIGN: u64 = 48 // large blocks begin 16 bytes into a page: this puts the slots into cache lines
+// A longer name: 128 bytes for it and its ';', then 32 for its stand-in, whose last byte is 1. No short name has that.
+priv const LONG_SIZE: u64 = 160
+
+// The same 32 bytes as lanes of another kind.
+@inline(always)
+priv fn u8_to_u64(v: simd<u8, 32>) -> simd<u64, 4> { std.simd.u64x4.from_u8_bits(v) }
+@inline(always)
+priv fn u8_to_u32(v: simd<u8, 32>) -> simd<u32, 8> { std.simd.u32x8.from_u8_bits(v) }
+@inline(always)
+priv fn u32_to_u8(v: simd<u32, 8>) -> simd<u8, 32> { std.simd.u32x8.to_u8_bits(v) }
+@inline(always)
+priv fn u64_to_u32(v: simd<u64, 4>) -> simd<u32, 8> { u8_to_u32(std.simd.u64x4.to_u8_bits(v)) }
+@inline(always)
+priv fn u32_to_u64(v: simd<u32, 8>) -> simd<u64, 4> { u8_to_u64(u32_to_u8(v)) }
+@inline(always)
+priv fn i32_to_u32(v: simd<i32, 8>) -> simd<u32, 8> { u8_to_u32(std.simd.i32x8.to_u8_bits(v)) }
+@inline(always)
+priv fn i32_to_u64(v: simd<i32, 8>) -> simd<u64, 4> { u8_to_u64(std.simd.i32x8.to_u8_bits(v)) }
+@inline(always)
+priv fn u64_to_i32(v: simd<u64, 4>) -> simd<i32, 8> { std.simd.i32x8.from_u8_bits(std.simd.u64x4.to_u8_bits(v)) }
+
+@inline(always)
+priv fn load(d: [u8], at: u64) -> simd<u8, 32> { std.simd.u8x32.load(d, at) }
+@inline(always)
+priv fn word(d: [u8], at: u64) -> u64 { std.bytes.load_u64_le(d, at) }
+@inline(always)
+priv fn none(v: simd<u8, 32>) -> bool { (v == std.simd.u8x32.splat(0)).all() }
+/// A bit for every ';' and every line end.
+@inline(always)
+priv fn marks(r: simd<u8, 32>) -> u32 { ((r == std.simd.u8x32.splat(';')) | (r == std.simd.u8x32.splat('\n'))).bitmask() }
+@inline(always)
+priv fn bits_of(r: simd<u8, 32>, c: u8) -> u32 { (r == std.simd.u8x32.splat(c)).bitmask() }
+/// The first n + 1 bytes, n < 32.
+@inline(always) @overflow(wrap)
+priv fn first(tab: [u8], v: simd<u8, 32>, n: u32) -> simd<u8, 32> { v & load(tab, MASKS + (n ^ 31).to_u64()) }
+
+/// The first 16 bytes of four names, folded into eight each.
+@inline(always)
+priv fn fold(a: simd<u8, 32>, c: simd<u8, 32>, b: simd<u8, 32>, d: simd<u8, 32>) -> simd<u64, 4> {
+    let x: [u64; 4] = std.simd.u64x4.to_array(halves(a, b))
+    let y: [u64; 4] = std.simd.u64x4.to_array(halves(c, d))
+    std.simd.u64x4.from_array([x[1], y[0], x[3], y[2]]) ^ std.simd.u64x4.from_array([x[0], y[1], x[2], y[3]])
+}
+@inline(always)
+priv fn halves(a: simd<u8, 32>, b: simd<u8, 32>) -> simd<u64, 4> {
+    let x: [u32; 8] = std.simd.u32x8.to_array(u8_to_u32(a))
+    let y: [u32; 8] = std.simd.u32x8.to_array(u8_to_u32(b))
+    u32_to_u64(std.simd.u32x8.from_array([x[0], x[1], x[2], x[3], y[0], y[1], y[2], y[3]]))
+}
+/// The lower halves of eight words, in the order of [[at]].
+@inline(always)
+priv fn lower(a: simd<u32, 8>, b: simd<u32, 8>) -> simd<u32, 8> {
+    let x: [u32; 8] = std.simd.u32x8.to_array(a)
+    let y: [u32; 8] = std.simd.u32x8.to_array(b)
+    std.simd.u32x8.from_array([x[0], x[2], y[0], y[2], x[4], x[6], y[4], y[6]])
+}
+@inline(always)
+priv fn upper(a: simd<u32, 8>, b: simd<u32, 8>) -> simd<u32, 8> {
+    let x: [u32; 8] = std.simd.u32x8.to_array(a)
+    let y: [u32; 8] = std.simd.u32x8.to_array(b)
+    std.simd.u32x8.from_array([x[1], x[3], y[1], y[3], x[5], x[7], y[5], y[7]])
+}
+/// The last eight bytes of the rows before the places a, c, b, d. Read as floats: that takes one instruction less for two of them.
+@inline(always)
+priv fn quads(data: [u8], a: u64, c: u64, b: u64, d: u64) -> simd<u32, 8> {
+    u8_to_u32(std.simd.f64x4.to_u8_bits(std.simd.f64x4.from_array([float(data, a), float(data, c), float(data, b), float(data, d)])))
+}
+@inline(always)
+priv fn float(data: [u8], at: u64) -> f64 { std.f64.from_bits(word(data, at)) }
+/// Where the offset of lane i stands: 0 2 4 6 1 3 5 7.
+@inline(always)
+priv fn at(i: u64) -> u64 { (i & 1) * 4 + (i >> 1) }
+
+@derive(Copy)
+priv struct Total { n: u64, sum: u64, min: i32, max: i32 }
+/// What belongs to a table apart from its slots.
+priv struct Names {
+    used: Vec<u32>, // by name: its slot
+    totals: Vec<Total>,
+    nlong: u64,
+    bits: u32,
+    mul: u32, // the hash multiplies by this
+    clashes: u64, // names that are not where their hash says
+    rebuilt: bool,
+    rounds: u32, // since the last look at how the number of names grows,
+    before: u64, // and how many there were then
+    bad: bool, // there was a malformed row
+    full: bool,
+    spare: u64, // written and never read
+    p: [u32; 8],
+    end: [u32; 8],
+}
+@derive(Copy)
+priv struct Key { key: simd<u8, 32>, e: u32 } // e: the offset of the last byte of the row
+@derive(Copy)
+priv struct Step { key: simd<u8, 32>, p: u64, rounds: i32 }
+
+/// Another place for a name whose first bytes many names share: from all of its bytes.
+@cold @overflow(wrap)
+priv fn elsewhere(words: [u64]) -> u32 {
+    let h: u64 = 0
+    for w in words {
+        h = (h ^ w) * K
+        h = h ^ (h >> 32)
+    }
+    h.to_u32()
+}
+/// Changes nothing, but the first access to a fresh page is now a write. If it were a read, the kernel would map its page of zeros there, and the
+/// write that follows would cost a second fault, which also interrupts all other threads.
+@inline(always)
+priv fn touch(mut tab: [u8], at: u64) { tab[at] = tab[at] | std.u8.black_box(0) }
+@inline(never) @overflow(wrap)
+priv fn touch_all(mut tab: [u8]) {
+    let i: u64 = 0
+    while i < tab.len() {
+        touch(mut tab, i)
+        i += PAGE
+    }
+}
+/// The offset of the slot of this key; a new key gets one.
+@inline(never) @overflow(wrap)
+priv fn find(mut tab: [u8], mut t: Names, k: simd<u8, 32>) -> u32 {
+    let q: [u64; 4] = std.simd.u64x4.to_array(u8_to_u64(k))
+    let mask: u32 = mask_of(t.bits)
+    let x: u32 = mix(k) * t.mul
+    let h: u32 = (x >> (26 - t.bits)) & mask
+    if t.bits == DENSE { h = h ^ std.bytes.load_u32_le(tab, MOVES + ((x >> 3) & IN_MOVES).to_u64()) }
+    let tries: u32 = 1
+    loop {
+        let s: u64 = slot(h)
+        touch(mut tab, s + 63)
+        let key: simd<u8, 32> = load(tab, s)
+        if none(key ^ k) { return h }
+        if none(key) {
+            if t.used.len() == MAX_NAMES {
+                t.full = true
+                return h
+            }
+            std.simd.u8x32.store(k, mut tab, s)
+            let empty: simd<u64, 2> = std.simd.u64x2.from_array([0, 0x7fff_ffff_7fff_ffff])
+            std.simd.u64x2.store(empty, mut tab, s + 32)
+            std.simd.u64x2.store(empty, mut tab, s + 48)
+            if tries > 1 { t.clashes += 1 }
+            t.used.push(h)
+            t.totals.push(Total { n: 0, sum: 0, min: 9999, max: -9999 })
+            return h
+        }
+        h = (if tries == 8 { elsewhere(q[0..4]) } else { h + 64 }) & mask
+        tries += 1
+    }
+}
+/// What the hash of a name is made from: its first 16 bytes, folded.
+@inline(always) @overflow(wrap)
+priv fn mix(k: simd<u8, 32>) -> u32 {
+    let w: u64 = u8_to_u64(k).lane(0) ^ u8_to_u64(k).lane(1)
+    w.to_u32() ^ ((w >> 32).to_u32() << 5)
+}
+@inline(always) @overflow(wrap)
+priv fn mask_of(bits: u32) -> u32 { ((1u32 << bits) - 1) << 6 }
+/// A new order for the table: every name goes to a new place.
+@inline(never) @overflow(wrap)
+priv fn rebuild(mut tab: [u8], mut t: Names) {
+    let n: u64 = t.used.len()
+    let old: Vec<simd<u8, 32>> = Vec.with_capacity(2 * n)
+    let mixed: Vec<u32> = Vec.with_capacity(n)
+    for i in 0..n {
+        let s: u64 = slot(t.used[i])
+        old.push(load(tab, s))
+        old.push(load(tab, s + 32))
+        mixed.push(mix(old[2 * i]))
+        std.simd.u8x32.store(std.simd.u8x32.splat(0), mut tab, s)
+    }
+    t.bits = if n <= MANY { SMALL } else if n <= DENSE_MAX { DENSE } else { LARGE }
+    if t.bits == SMALL { t.mul = best_factor(mixed) }
+    t.rebuilt = true
+    if t.bits == DENSE { spread(mut tab, mixed, t.mul) }
+    let totals: Vec<Total> = t.totals.clone()
+    t.used.clear()
+    t.totals.clear()
+    t.clashes = 0
+    for i in 0..n {
+        let h: u32 = find(mut tab, mut t, old[2 * i])
+        std.simd.u8x32.store(old[2 * i + 1], mut tab, slot(h) + 32)
+    }
+    t.totals = totals
+}
+/// The factor for the hash that keeps most names apart in the small table, of the few that it tries.
+@overflow(wrap)
+priv fn best_factor(mixed: [u32]) -> u32 {
+    let taken: Vec<u32> = Vec.filled(1u64 << SMALL.to_u64(), 0)
+    let mul: u32 = MUL
+    let best: u32 = MUL
+    let least: u32 = std.u32.MAX
+    for trial in 1u32..33 {
+        let clashes: u32 = 0
+        for x in mixed {
+            let h: u64 = ((x * mul) >> (32 - SMALL)).to_u64()
+            if taken[h] == trial { clashes += 1 }
+            taken[h] = trial
+        }
+        if clashes < least {
+            least = clashes
+            best = mul
+        }
+        if clashes == 0 { break }
+        mul = (mul * 0x915F_77F5) | 1
+    }
+    best
+}
+/// Fills MOVES: the names that share an entry get a move that takes them all to free slots, the entries with the most names first.
+@overflow(wrap)
+priv fn spread(mut tab: [u8], mixed: [u32], mul: u32) {
+    let first: Vec<u32> = Vec.filled(4097, 0) // where the names of an entry begin in `order`
+    for x in mixed { first[entry(x * mul) + 1] += 1 }
+    let most: u32 = 0
+    for i in 0..4096 {
+        most = std.num.max(most, first[i + 1])
+        first[i + 1] += first[i]
+    }
+    let next: Vec<u32> = first.clone()
+    let order: Vec<u32> = Vec.filled(mixed.len(), 0)
+    for x in mixed {
+        let e: u64 = entry(x * mul)
+        order[next[e].to_u64()] = (x * mul) >> (32 - DENSE)
+        next[e] += 1
+    }
+    let taken: Vec<bool> = Vec.filled(1u64 << DENSE.to_u64(), false)
+    while most > 0 {
+        for e in 0..4096 {
+            let names: [u32] = order[first[e].to_u64()..first[e + 1].to_u64()]
+            if names.len() != most.to_u64() { continue }
+            let by: u32 = 0
+            while by < 1u32 << DENSE && !fits(names, by, mut taken) { by += 1 }
+            std.bytes.store_u32_le_slice(mut tab, MOVES + 4 * e, (by << 6) & mask_of(DENSE)) // if none fits, 0: then `find` goes on from there
+        }
+        most -= 1
+    }
+}
+@inline(always) @overflow(wrap)
+priv fn entry(x: u32) -> u64 { ((x >> 5) & 4095).to_u64() }
+/// Takes the slots, if all of them are free.
+@overflow(wrap)
+priv fn fits(names: [u32], by: u32, mut taken: [bool]) -> bool {
+    for i in 0..names.len() {
+        let s: u64 = (names[i] ^ by).to_u64()
+        if taken[s] {
+            for j in 0..i { taken[(names[j] ^ by).to_u64()] = false }
+            return false
+        }
+        taken[s] = true
+    }
+    true
+}
+@inline(always)
+priv fn differs128(long: [u8], s: u64, v0: simd<u8, 32>, v1: simd<u8, 32>, v2: simd<u8, 32>, v3: simd<u8, 32>) -> simd<u8, 32> {
+    (load(long, s) ^ v0) | (load(long, s + 32) ^ v1) | (load(long, s + 64) ^ v2) | (load(long, s + 96) ^ v3)
+}
+@cold
+priv fn elsewhere128(v0: simd<u8, 32>, v1: simd<u8, 32>, v2: simd<u8, 32>, v3: simd<u8, 32>) -> u32 {
+    let words: [u64; 16] = [0u64; 16]
+    std.simd.u64x4.store_slice(u8_to_u64(v0), mut words[0..16], 0)
+    std.simd.u64x4.store_slice(u8_to_u64(v1), mut words[0..16], 4)
+    std.simd.u64x4.store_slice(u8_to_u64(v2), mut words[0..16], 8)
+    std.simd.u64x4.store_slice(u8_to_u64(v3), mut words[0..16], 12)
+    elsewhere(words[0..16])
+}
+/// Where the mask for the first n + 1 of 128 bytes is, n <= 128.
+@inline(always) @overflow(wrap)
+priv fn first128(n: u64) -> u64 { MASKS128 + (n ^ 127) }
+/// The entry of a longer name that is not at i, where its hash says. A new name gets one.
+@cold @overflow(wrap)
+priv fn find_long(data: [u8], tab: [u8], mut long: [u8], mut t: Names, p: u64, n: u64, hash: u64) -> u64 {
+    let i: u64 = hash >> (64 - LONG_BITS)
+    if n > NAME_MAX || n == 0 || data.find_byte(p + LEAD, p + LEAD + n, '\n') < p + LEAD + n {
+        t.bad = true
+        return i * LONG_SIZE
+    }
+    if t.nlong == 0 { touch_all(mut long) }
+    let m: u64 = first128(n)
+    let v0: simd<u8, 32> = load(data, p + LEAD) & load(tab, m)
+    let v1: simd<u8, 32> = load(data, p + LEAD + 32) & load(tab, m + 32)
+    let v2: simd<u8, 32> = load(data, p + LEAD + 64) & load(tab, m + 64)
+    let v3: simd<u8, 32> = load(data, p + LEAD + 96) & load(tab, m + 96)
+    let tries: u32 = 1
+    loop {
+        let s: u64 = i * LONG_SIZE
+        if none(differs128(long, s, v0, v1, v2, v3)) { return s }
+        if long[s + 159] == 0 {
+            if t.nlong + 1 == LONGS {
+                t.full = true
+                return s
+            }
+            t.nlong += 1
+            std.simd.u8x32.store(v0, mut long, s)
+            std.simd.u8x32.store(v1, mut long, s + 32)
+            std.simd.u8x32.store(v2, mut long, s + 64)
+            std.simd.u8x32.store(v3, mut long, s + 96)
+            std.bytes.store_u64_le_slice(mut long, s + 128, hash)
+            std.bytes.store_u64_le_slice(mut long, s + 136, i)
+            long[s + 159] = 1
+            return s
+        }
+        i = (if tries == 8 { elsewhere128(v0, v1, v2, v3).to_u64() } else { i + 1 }) & (LONGS - 1)
+        tries += 1
+    }
+}
+/// Whether the eight bytes after a ';' begin with a number and a line end.
+@inline(always) @overflow(wrap)
+priv fn value_ok(w: u64) -> bool {
+    let u: u64 = if w & 0xff == '-' { w >> 8 } else { w }
+    // "0d.d\n" or "dd.d\n" against "00.0\n"
+    let x: u64 = (if u & 0x1000 == 0 { (u << 8) | 0x30 } else { u }) ^ 0x0a_302e_3030
+    ((x & 0xff_f0ff_f0f0) | (((x & 0x0f00_0f0f) + 0x0600_0606) & 0x1000_1010)) == 0
+}
+/// A row with a name that the slots have no room for, or that is malformed, its first 32 bytes in r0; with the key that stands in for its name.
+@inline(always) @overflow(wrap)
+priv fn long_row(data: [u8], tab: [u8], mut long: [u8], mut t: Names, p: u64, r0: simd<u8, 32>) -> Key {
+    let r1: simd<u8, 32> = load(data, p + LEAD + 32)
+    let r2: simd<u8, 32> = load(data, p + LEAD + 64)
+    let r3: simd<u8, 32> = load(data, p + LEAD + 96)
+    let lo: u64 = bits_of(r0, ';').to_u64() | (bits_of(r1, ';').to_u64() << 32)
+    let n: u64 = if lo != 0 { lo.trailing_zeros() } else { 64 + (bits_of(r2, ';').to_u64() | (bits_of(r3, ';').to_u64() << 32)).trailing_zeros() }
+    let w: u64 = word(data, p + LEAD + n + 1)
+    let e: u64 = n + 3 + ((~w & 0x1010_1000).trailing_zeros() >> 3)
+    if CHECK && !value_ok(w) { t.bad = true }
+    let m: u64 = first128(n)
+    let hash: u64 = (((((word(data, p + LEAD) * K) ^ word(data, p + LEAD + 8)) * K) ^ word(data, p + n)) * K) // the last is the end of the name
+    let s: u64 = (hash >> (64 - LONG_BITS)) * LONG_SIZE
+    if !none(differs128(long, s, r0 & load(tab, m), r1 & load(tab, m + 32), r2 & load(tab, m + 64), r3 & load(tab, m + 96))) {
+        s = find_long(data, tab, mut long, mut t, p, n, hash)
+    }
+    Key { key: load(long, s + 128), e: e.to_u32() }
+}
+/// The key of the row at p and the offset of its end, with every check.
+@inline(never) @overflow(wrap)
+priv fn key_at(data: [u8], tab: [u8], mut long: [u8], mut t: Names, p: u64) -> Key {
+    let r: simd<u8, 32> = load(data, p + LEAD)
+    let m: u32 = bits_of(r, ';')
+    let n: u32 = m.trailing_zeros()
+    let e: u32 = bits_of(r, '\n').trailing_zeros()
+    if e == 32 { return long_row(data, tab, mut long, mut t, p, r) }
+    if n == 0 || n > e || !value_ok(word(data, p + LEAD + n.to_u64() + 1)) {
+        t.bad = true
+        n = 0
+    }
+    Key { key: first(tab, r, n), e }
+}
+/// One row, without the vectors. Returns the start of the next.
+@inline(never) @overflow(wrap)
+priv fn one_row(data: [u8], mut tab: [u8], mut long: [u8], mut t: Names, p: u64) -> u32 {
+    let row: Key = key_at(data, tab, mut long, mut t, p)
+    let h: u32 = find(mut tab, mut t, row.key)
+    let w: u64 = word(data, p + row.e.to_u64() + 1) // the last eight bytes of the row
+    let v: i32 = ((w >> 48).to_u8().to_i32() - 48) + ((w >> 32).to_u8().to_i32() - 48) * 10
+    let c: u8 = (w >> 24).to_u8()
+    let negative: bool = c == '-'
+    if c != '-' && c != ';' {
+        v += (c.to_i32() - 48) * 100
+        negative = (w >> 16).to_u8() == '-'
+    }
+    v = BIAS + (if negative { -v } else { v })
+    let a: u64 = slot(h) + 32
+    let old: simd<u64, 2> = std.simd.u64x2.load(tab, a)
+    let low: u32 = std.num.min(old.lane(1).to_u32().to_i32(), v).to_u32()
+    let high: u32 = std.num.min((old.lane(1) >> 32).to_u32().to_i32(), -v).to_u32()
+    std.simd.u64x2.store(std.simd.u64x2.from_array([old.lane(0) + (v.to_u64() | (1u64 << SUM_BITS)), low.to_u64() | (high.to_u64() << 32)]), mut tab, a)
+    p.to_u32() + row.e + 1
+}
+/// The start of the row that ends before p.
+@inline(always) @overflow(wrap)
+priv fn row_before(data: [u8], end: u64) -> u64 {
+    let p: u64 = end + LEAD - 1
+    while p > 0 && data[p - 1] != '\n' { p -= 1 }
+    if p < LEAD { 0 } else { p - LEAD }
+}
+/// Some name of the round is not where its hash says. The rows are `back` rows before p.
+@cold @overflow(wrap)
+priv fn lookup(data: [u8], mut tab: [u8], mut long: [u8], mut t: Names, mut offs: [u32; 16], p: [u64; 8], back: u32, wrong: simd<u8, 32>) {
+    if !none(wrong) { t.bad = true }
+    let q: [u64; 8] = [0u64; 8]
+    for i in 0..8 {
+        let r: u64 = p[i]
+        for _ in 0..back { r = row_before(data, r) }
+        q[i] = r
+    }
+    // all of them first, so that the processor loads the slots side by side
+    let todo: u32 = 0
+    for i in 0..8 {
+        let r: simd<u8, 32> = load(data, q[i] + LEAD)
+        let m: u32 = marks(r)
+        let key: simd<u8, 32> = first(tab, r, m.trailing_zeros() & 31)
+        let bad: bool = m & (m - 1) == 0 || !none(key ^ load(tab, slot(offs[at(i)])))
+        todo = todo | ((if bad { 1u32 } else { 0u32 }) << i.to_u32())
+    }
+    while todo != 0 {
+        let i: u64 = todo.trailing_zeros().to_u64()
+        todo = todo & (todo - 1)
+        let row: Key = key_at(data, tab, mut long, mut t, q[i])
+        offs[at(i)] = find(mut tab, mut t, row.key)
+    }
+}
+
+/// Tells the compiler that the way here is rare, so that it keeps this code out of the main loop.
+@cold
+priv fn rarely(x: i32) -> i32 { x.black_box() }
+/// Finds the ends of the name and of the row of a lane, keeps the name, goes to the next row.
+@inline(always) @overflow(wrap)
+priv fn split(data: [u8], tab: [u8], mut long: [u8], mut t: Names, p: u64, rounds: i32, d: simd<u8, 32>) -> Step {
+    let r: simd<u8, 32> = load(data, p + LEAD)
+    let m: u32 = marks(r)
+    let m2: u32 = m & (m - 1)
+    if m2 == 0 {
+        // otherwise the compiler puts off what the last lanes have begun, and does it here and in the main path
+        t.spare = u8_to_u64(d).lane(0)
+        let row: Key = long_row(data, tab, mut long[0..LONGS * LONG_SIZE], mut t, p, r)
+        return Step { key: row.key, p: ((p.to_u32() + row.e + 1) & IN_SPAN).to_u64(), rounds: rarely(rounds) - (row.e >> 5).to_i32() }
+    }
+    Step { key: first(tab, r, m.trailing_zeros()), p: ((p.to_u32() + m2.trailing_zeros() + 1) & IN_SPAN).to_u64(), rounds }
+}
+@inline(always)
+priv fn slot(offset: u32) -> u64 { (offset & IN_SLOTS).to_u64() + SLOTS }
+@inline(always)
+priv fn slot_of(offs: [u32; 16], get: u64, i: u64) -> u64 { slot(std.u32.black_box(offs[get + at(i)])) }
+/// The name of lane i against that of its slot.
+@inline(always)
+priv fn differs(tab: [u8], offs: [u32; 16], get: u64, k: simd<u8, 32>, i: u64) -> simd<u8, 32> { k ^ load(tab, slot(offs[get + at(i)])) }
+/// To two accumulators at once. s has zeros where low has numbers, and low the highest ones where s has a sum: then one minimum does for both, and
+/// the compiler has no reason to do it in halves.
+@inline(always) @overflow(wrap)
+priv fn add2(mut tab: [u8], offs: [u32; 16], get: u64, s: simd<u64, 4>, low: simd<i32, 8>, i: u64) {
+    let a: u64 = slot_of(offs, get, i) + 32
+    let b: u64 = slot_of(offs, get, i + 1) + 48
+    let x: [u64; 2] = std.simd.u64x2.to_array(std.simd.u64x2.load(tab, a))
+    let y: [u64; 2] = std.simd.u64x2.to_array(std.simd.u64x2.load(tab, b))
+    let old: simd<u64, 4> = std.simd.u64x4.from_array([x[0], x[1], y[0], y[1]])
+    let new: [u64; 4] = std.simd.u64x4.to_array(i32_to_u64(std.simd.i32x8.min(u64_to_i32(old + s), low)))
+    std.simd.u64x2.store(std.simd.u64x2.from_array([new[0], new[1]]), mut tab, a)
+    std.simd.u64x2.store(std.simd.u64x2.from_array([new[2], new[3]]), mut tab, b)
+}
+@inline(always) @overflow(wrap)
+priv fn add(mut tab: [u8], offs: [u32; 16], get: u64, v: simd<i32, 8>) {
+    let x: [u32; 8] = std.simd.u32x8.to_array(i32_to_u32(v))
+    let n: [u32; 8] = std.simd.u32x8.to_array(i32_to_u32(std.simd.i32x8.splat(0) - v))
+    let one: u32 = 16 // 1 << (SUM_BITS - 32)
+    let s1: [u64; 4] = std.simd.u64x4.to_array(u32_to_u64(std.simd.u32x8.from_array([x[0], one, x[1], one, x[4], one, x[5], one])))
+    let s2: [u64; 4] = std.simd.u64x4.to_array(u32_to_u64(std.simd.u32x8.from_array([x[2], one, x[3], one, x[6], one, x[7], one])))
+    let m1: [u64; 4] = std.simd.u64x4.to_array(u32_to_u64(std.simd.u32x8.from_array([x[0], n[0], x[1], n[1], x[4], n[4], x[5], n[5]])))
+    let m2: [u64; 4] = std.simd.u64x4.to_array(u32_to_u64(std.simd.u32x8.from_array([x[2], n[2], x[3], n[3], x[6], n[6], x[7], n[7]])))
+    let most: u64 = 0x7fff_ffff_7fff_ffff
+    add2(mut tab, offs, get, std.simd.u64x4.from_array([s1[0], 0, s1[2], 0]), u64_to_i32(std.simd.u64x4.from_array([most, m1[0], most, m1[2]])), 0)
+    add2(mut tab, offs, get, std.simd.u64x4.from_array([s1[1], 0, s1[3], 0]), u64_to_i32(std.simd.u64x4.from_array([most, m1[1], most, m1[3]])), 2)
+    add2(mut tab, offs, get, std.simd.u64x4.from_array([s2[0], 0, s2[2], 0]), u64_to_i32(std.simd.u64x4.from_array([most, m2[0], most, m2[2]])), 4)
+    add2(mut tab, offs, get, std.simd.u64x4.from_array([s2[1], 0, s2[3], 0]), u64_to_i32(std.simd.u64x4.from_array([most, m2[1], most, m2[3]])), 6)
+}
+@derive(Copy)
+priv struct Numbers { v: simd<i32, 8>, wrong: simd<u8, 32> }
+/// The temperatures + BIAS, from the last eight bytes of the rows: hi = c2 '.' c4 '\n', and lo = .. .. c0 c1, where c1 is a digit, or '-'
+/// (then c0 is ';'), or ';' (then c0 belongs to the name). What is left of `wrong` is zero if all eight are numbers after a ';'.
+@inline(always) @overflow(wrap)
+priv fn numbers(lo: simd<u32, 8>, hi: simd<u32, 8>) -> Numbers {
+    let wrong: simd<u8, 32> = std.simd.u8x32.splat(0)
+    let digits: simd<u32, 8> = hi ^ std.simd.u32x8.splat(0x0a30_2e30) // digits become 0 to 9, '.' and '\n' become 0
+    let c1: simd<u32, 8> = lo ^ std.simd.u32x8.splat(0x3000_0000)
+    let two: simd<bool, 8> = std.simd.u32x8.min(c1, std.simd.u32x8.splat(0x09ff_ffff)) == c1 // c1 is a digit
+    let before: simd<u32, 8> = std.simd.u32x8.select(two, lo << std.simd.u32x8.splat(8), lo) >> std.simd.u32x8.splat(16) // the two bytes before the digits
+    let minus: simd<bool, 8> = before == std.simd.u32x8.splat(0x2d3b) // ';' '-'
+    // bytes: c1 c2 0 c4. In 16 bits c1 * 2561 is (c1 * 10 + c2) * 256 + c1; then madd, and c1 leaves with the shift
+    let all: simd<u32, 8> = (digits << std.simd.u32x8.splat(8)) | std.simd.u32x8.select(two, c1 >> std.simd.u32x8.splat(24), std.simd.u32x8.splat(0))
+    let pairs: simd<i16, 16> = i16s(all) * i16s(std.simd.u32x8.splat(0x0001_0a01))
+    let weights: simd<u32, 8> = std.simd.u32x8.select(minus, std.simd.u32x8.splat(0xffff_fff6), std.simd.u32x8.splat(0x0001_000a)) // 10 and 1, or -10 and -1
+    let v: simd<i32, 8> = (std.simd.i16x16.madd(pairs, i16s(weights)) + std.simd.i32x8.splat(BIAS * 256 + 128)) >> std.simd.i32x8.splat(8)
+    if CHECK {
+        let most: simd<u32, 8> = std.simd.u32x8.splat(0x0009_0009)
+        let plus: simd<u32, 8> = (before >> std.simd.u32x8.splat(8)) ^ std.simd.u32x8.splat(';')
+        wrong = std.simd.u8x32.sat_sub(u32_to_u8(digits), u32_to_u8(most)) | u32_to_u8(std.simd.u32x8.select(minus, std.simd.u32x8.splat(0), plus))
+    }
+    Numbers { v, wrong }
+}
+@inline(always)
+priv fn i16s(v: simd<u32, 8>) -> simd<i16, 16> { std.simd.i16x16.from_u8_bits(u32_to_u8(v)) }
+
+/// Rounds of eight rows, one per lane; every lane has at least 32 * rounds bytes left.
+@inline(always) @overflow(wrap)
+priv fn rounds_of_eight(data: [u8], mut tab: [u8], mut long: [u8], mut t: Names, start: i32, dense: bool) {
+    let shift: simd<u32, 8> = std.simd.u32x8.splat(26 - t.bits)
+    let mask: simd<u32, 8> = std.simd.u32x8.splat(mask_of(t.bits))
+    let mul: simd<u32, 8> = std.simd.u32x8.splat(t.mul)
+    let offs: [u32; 16] = [0u32; 16]
+    let get: u64 = std.u64.black_box(0) & 7 // zero, but the compiler doesn't know: so it reads the offsets from memory, and does not take them out of the vector
+    let s0: Step = split(data, tab, mut long, mut t, (t.p[0] & IN_SPAN).to_u64(), start, std.simd.u8x32.splat(0))
+    let s1: Step = split(data, tab, mut long, mut t, (t.p[1] & IN_SPAN).to_u64(), s0.rounds, std.simd.u8x32.splat(0))
+    let s2: Step = split(data, tab, mut long, mut t, (t.p[2] & IN_SPAN).to_u64(), s1.rounds, std.simd.u8x32.splat(0))
+    let s3: Step = split(data, tab, mut long, mut t, (t.p[3] & IN_SPAN).to_u64(), s2.rounds, std.simd.u8x32.splat(0))
+    let s4: Step = split(data, tab, mut long, mut t, (t.p[4] & IN_SPAN).to_u64(), s3.rounds, std.simd.u8x32.splat(0))
+    let s5: Step = split(data, tab, mut long, mut t, (t.p[5] & IN_SPAN).to_u64(), s4.rounds, std.simd.u8x32.splat(0))
+    let s6: Step = split(data, tab, mut long, mut t, (t.p[6] & IN_SPAN).to_u64(), s5.rounds, std.simd.u8x32.splat(0))
+    let s7: Step = split(data, tab, mut long, mut t, (t.p[7] & IN_SPAN).to_u64(), s6.rounds, std.simd.u8x32.splat(0))
+    let rounds: i32 = s7.rounds
+    let x: simd<i32, 8> = std.simd.i32x8.splat(0)
+    let d: simd<u8, 32> = std.simd.u8x32.splat(0)
+    let wrong: simd<u8, 32> = d
+    while true {
+        // the hash of the names, as the offsets of their slots
+        let n0: simd<u32, 8> = u64_to_u32(fold(s0.key, s2.key, s1.key, s3.key))
+        let n1: simd<u32, 8> = u64_to_u32(fold(s4.key, s6.key, s5.key, s7.key))
+        let h: simd<u32, 8> = lower(n0, n1) ^ (upper(n0, n1) << std.simd.u32x8.splat(5))
+        h = h * mul
+        std.simd.u32x8.store_slice((h >> shift) & mask, mut offs[0..16], 0)
+        if dense {
+            std.simd.u32x8.store_slice(h >> std.simd.u32x8.splat(3), mut offs[0..16], 8)
+            for i in 0..8 {
+                let m: u32 = std.bytes.load_u32_le(tab, MOVES + (std.u32.black_box(offs[get + 8 + i]) & IN_MOVES).to_u64())
+                offs[get + i] = std.u32.black_box(offs[get + i] ^ m)
+            }
+        }
+
+        let a: simd<u32, 8> = quads(data, s0.p, s2.p, s1.p, s3.p)
+        let b: simd<u32, 8> = quads(data, s4.p, s6.p, s5.p, s7.p)
+        let number: Numbers = numbers(lower(a, b), upper(a, b))
+        x = number.v
+        wrong = number.wrong
+
+        rounds -= 1
+        d = wrong
+        if rounds <= 0 { break }
+        d = d | differs(tab, offs, get, s0.key, 0)
+        s0 = split(data, tab, mut long, mut t, s0.p, rounds, d)
+        d = d | differs(tab, offs, get, s1.key, 1)
+        s1 = split(data, tab, mut long, mut t, s1.p, s0.rounds, d)
+        d = d | differs(tab, offs, get, s2.key, 2)
+        s2 = split(data, tab, mut long, mut t, s2.p, s1.rounds, d)
+        d = d | differs(tab, offs, get, s3.key, 3)
+        s3 = split(data, tab, mut long, mut t, s3.p, s2.rounds, d)
+        d = d | differs(tab, offs, get, s4.key, 4)
+        s4 = split(data, tab, mut long, mut t, s4.p, s3.rounds, d)
+        d = d | differs(tab, offs, get, s5.key, 5)
+        s5 = split(data, tab, mut long, mut t, s5.p, s4.rounds, d)
+        d = d | differs(tab, offs, get, s6.key, 6)
+        s6 = split(data, tab, mut long, mut t, s6.p, s5.rounds, d)
+        d = d | differs(tab, offs, get, s7.key, 7)
+        s7 = split(data, tab, mut long, mut t, s7.p, s6.rounds, d)
+        rounds = s7.rounds
+        if !none(d) { lookup(data, mut tab[0..TABLE_SIZE], mut long[0..LONGS * LONG_SIZE], mut t, mut offs, [s0.p, s1.p, s2.p, s3.p, s4.p, s5.p, s6.p, s7.p], 2, wrong) }
+        add(mut tab, offs, get, x)
+    }
+    d = d | differs(tab, offs, get, s0.key, 0) | differs(tab, offs, get, s1.key, 1) | differs(tab, offs, get, s2.key, 2) | differs(tab, offs, get, s3.key, 3)
+    d = d | differs(tab, offs, get, s4.key, 4) | differs(tab, offs, get, s5.key, 5) | differs(tab, offs, get, s6.key, 6) | differs(tab, offs, get, s7.key, 7)
+    if !none(d) { lookup(data, mut tab[0..TABLE_SIZE], mut long[0..LONGS * LONG_SIZE], mut t, mut offs, [s0.p, s1.p, s2.p, s3.p, s4.p, s5.p, s6.p, s7.p], 1, wrong) }
+    add(mut tab, offs, get, x)
+    t.p = [s0.p.to_u32(), s1.p.to_u32(), s2.p.to_u32(), s3.p.to_u32(), s4.p.to_u32(), s5.p.to_u32(), s6.p.to_u32(), s7.p.to_u32()]
+}
+
+/// The slices are cut to lengths that are constants: one check each, here, and the compiler can prove the rest.
+@inline(never)
+priv fn run(data: [u8], mut tab: [u8], mut long: [u8], mut t: Names, rounds: i32) {
+    if t.bits == DENSE {
+        rounds_of_eight(data[0..SPAN + TAIL], mut tab[0..TABLE_SIZE], mut long[0..LONGS * LONG_SIZE], mut t, rounds, true)
+    } else {
+        rounds_of_eight(data[0..SPAN + TAIL], mut tab[0..TABLE_SIZE], mut long[0..LONGS * LONG_SIZE], mut t, rounds, false)
+    }
+}
+
+/// The first row that starts at p or later, or `to`.
+@overflow(wrap)
+priv fn row_after(data: [u8], start: u32, to: u32) -> u32 {
+    let p: u32 = start
+    while p < to {
+        if data[p.to_u64() + LEAD - 1] == '\n' { return p }
+        p += 1
+    }
+    to
+}
+/// All rows that start in from..to. There is a '\n' before `from`, and the last row ends before SPAN + TAIL.
+@inline(never) @overflow(wrap)
+priv fn scan(data: [u8], mut tab: [u8], mut long: [u8], mut t: Names, from: u32, to: u32) {
+    let next: u32 = from
+    let more: bool = true
+    for i in 0..8 {
+        t.p[i] = to
+        t.end[i] = to
+    }
+    while more && !t.bad && !t.full {
+        for i in 0..8 {
+            // no round takes more than 32 bytes of a lane, except for long rows, which it counts
+            while more && t.p[i] + 32 > t.end[i] {
+                while t.p[i] < t.end[i] && !t.bad { t.p[i] = one_row(data, mut tab, mut long, mut t, t.p[i].to_u64()) }
+                if t.bad { return }
+                if next < to {
+                    t.p[i] = row_after(data, next, to)
+                    next = if to - next > PIECE + PIECE / 2 { next + PIECE } else { to }
+                    t.end[i] = next
+                    continue
+                }
+                // nothing new: take half of the longest lane
+                let j: u64 = 0
+                let longest: u32 = 0
+                for l in 0..8 {
+                    if t.end[l] > t.p[l] && t.end[l] - t.p[l] > longest {
+                        j = l
+                        longest = t.end[l] - t.p[l]
+                    }
+                }
+                if longest < 1024 {
+                    more = false
+                } else {
+                    t.p[i] = row_after(data, t.p[j] + longest / 2, t.end[j])
+                    t.end[i] = t.end[j]
+                    t.end[j] = t.p[i]
+                    if t.p[i] == t.end[i] { // no row begins within 512 bytes
+                        t.bad = true
+                        return
+                    }
+                }
+            }
+        }
+        if more {
+            let least: u32 = std.u32.MAX
+            for i in 0..8 { least = std.num.min(least, t.end[i] - t.p[i]) }
+            run(data, mut tab, mut long, mut t, (least / 32).to_i32())
+            t.rounds += least / 32
+            if t.rounds > 8192 {
+                // Not before most names are known: the loop reads the slot of a name that it doesn't know yet, and on a fresh page that is slow, see [[touch]].
+                let n: u64 = t.used.len()
+                if n - t.before <= n / 64 && (if t.bits == SMALL { n > MANY || (t.clashes > 0 && !t.rebuilt) } else { t.bits == DENSE && n > DENSE_MAX }) {
+                    rebuild(mut tab, mut t)
+                }
+                t.rounds = 0
+                t.before = n
+            }
+        }
+    }
+    for i in 0..8 {
+        while t.p[i] < t.end[i] && !t.bad && !t.full { t.p[i] = one_row(data, mut tab, mut long, mut t, t.p[i].to_u64()) }
+    }
+}
+/// Moves the sums to the totals, before a sum can run over.
+@overflow(wrap)
+priv fn flush(mut tab: [u8], mut t: Names) {
+    for i in 0..t.used.len() {
+        for j in 0..2 {
+            let at: u64 = slot(t.used[i]) + 32 + j * 16
+            let a: simd<u64, 2> = std.simd.u64x2.load(tab, at)
+            let n: u64 = a.lane(0) >> SUM_BITS
+            if n == 0 { continue }
+            t.totals[i].n += n
+            t.totals[i].sum += (a.lane(0) & ((1u64 << SUM_BITS) - 1)) - n * BIAS.to_u64()
+            t.totals[i].min = std.num.min(t.totals[i].min, a.lane(1).to_u32().to_i32() - BIAS)
+            t.totals[i].max = std.num.max(t.totals[i].max, -(a.lane(1) >> 32).to_u32().to_i32() - BIAS)
+            std.simd.u64x2.store(std.simd.u64x2.from_array([0, a.lane(1)]), mut tab, at)
+        }
+    }
+}
+
+@derive(Copy)
+priv struct Input { fd: std.os.BorrowedFd, size: u64, huge_pages: bool }
+@derive(Copy)
+priv struct Total2 { name: u64, len: u64, total: Total }
+/// What a thread found: its names one after another, and their totals.
+priv struct Found { names: Vec<u8>, rows: Vec<Total2>, bad: bool, full: bool }
+
+/// The memory of a thread, and what it finds. Large zeroed blocks cost nothing until they are touched.
+priv fn work(input: Input, next_unit: std.sync.Atomic<u64>) -> Found needs { std.os.Libc } fails { std.os.Errno } {
+    let t: Names = Names { used: [], totals: [], nlong: 0, bits: SMALL, mul: MUL, clashes: 0, rebuilt: false, rounds: 0, before: 0, bad: false, full: false, spare: 0, p: [0u32; 8], end: [0u32; 8] }
+    let table: Vec<u8> = Vec.zeroed_u8(ALIGN + TABLE_SIZE)
+    let long: Vec<u8> = Vec.zeroed_u8(LONGS * LONG_SIZE)
+    let buffer: Vec<u8> = Vec.zeroed_u8(SPAN + TAIL + PAGE)
+    units(input, next_unit, mut buffer[0..SPAN + TAIL + PAGE], mut table[ALIGN..ALIGN + TABLE_SIZE], mut long[0..LONGS * LONG_SIZE], mut t)?
+    found(table[ALIGN..ALIGN + TABLE_SIZE], long, t)
+}
+/// Takes units of the file until none is left.
+@overflow(wrap)
+priv fn units(input: Input, next_unit: std.sync.Atomic<u64>, mut buffer: [u8], mut tab: [u8], mut long: [u8], mut t: Names) needs { std.os.Libc } fails { std.os.Errno } {
+    touch_all(mut tab[0..SLOTS + (64u64 << SMALL.to_u64())])
+    for i in 0..32 { tab[MASKS + i] = 0xff }
+    for i in 0..128 { tab[MASKS128 + i] = 0xff }
+    let best: [u64; 2] = [std.u64.MAX, std.u64.MAX] // shortest time for a unit, each way
+    let tried: u64 = 0
+    let done: u64 = 0
+    while !t.bad && !t.full {
+        let from: u64 = next_unit.fetch_add(UNIT, std.sync.Ordering.Relaxed)
+        if from >= input.size { break }
+        let to: u64 = std.num.min(from + UNIT, input.size)
+        if from == 0 || input.size - to < 2 * PAGE { // the ends of the file, where a mapping has no room around the rows
+            copy(mut buffer, mut tab, mut long, mut t, input, from, to)?
+            continue
+        }
+        // Two ways: mapped or copied. On huge pages mapping always wins. The first unit fills the table and does not count, the next four are tried in turn.
+        let mapped: bool = input.huge_pages || (if tried < 5 { tried & 1 == 0 } else { best[1] < best[0] })
+        let start: u64 = if tried < 5 { std.perf.now_ns() } else { 0 }
+        if mapped {
+            let view: std.ReadMap = input.fd.mmap_ro_fd_at(from - PAGE, UNIT + 3 * PAGE)?
+            scan(view.view_of(), mut tab, mut long, mut t, (PAGE - LEAD).to_u32(), (PAGE - LEAD + to - from).to_u32())
+            std.ReadMap.close(move view)?
+        } else {
+            copy(mut buffer, mut tab, mut long, mut t, input, from, to)?
+        }
+        if tried < 5 {
+            let way: u64 = if mapped { 1 } else { 0 }
+            if tried > 0 { best[way] = std.num.min(best[way], std.perf.now_ns() - start) }
+            tried += 1
+        }
+        done += UNIT
+        if done >= 134217728 {
+            flush(mut tab, mut t)
+            done = 0
+        }
+    }
+    flush(mut tab, mut t)
+}
+/// Rows of the file that start in first..last, read into a buffer that fits the cache.
+@overflow(wrap)
+priv fn copy(mut buffer: [u8], mut tab: [u8], mut long: [u8], mut t: Names, input: Input, start: u64, last: u64) needs { std.os.Libc } fails { std.os.Errno } {
+    let row: u64 = PAGE // where the first row goes
+    let from: u64 = start
+    while from < last && !t.bad && !t.full {
+        let to: u64 = std.num.min(from + WINDOW, last)
+        let lead: u64 = if from != 0 { 64 } else { 0 }
+        let want: u64 = lead + to - from + 256
+        let n: u64 = 0
+        while n < want {
+            let k: u64 = input.fd.pread(mut buffer[row - lead + n..row - lead + want], from - lead + n)?
+            if k == 0 { break }
+            n += k
+        }
+        if n < lead + to - from { fail std.os.Errno { code: 5 } } // the file shrank
+        if from == 0 { buffer[row - 1] = '\n' }
+        if n < want { // the end of the file: if the last row lacks its line end, it gets one
+            for i in n..want { buffer[row - lead + i] = 0 }
+            if buffer[row - lead + n - 1] != '\n' { buffer[row - lead + n] = '\n' }
+        }
+        scan(buffer, mut tab, mut long, mut t, (row - LEAD).to_u32(), (row - LEAD + to - from).to_u32())
+        from += WINDOW
+    }
+}
+priv fn found(tab: [u8], long: [u8], t: Names) -> Found {
+    let names: Vec<u8> = Vec.with_capacity(t.used.len() * 32)
+    let rows: Vec<Total2> = Vec.with_capacity(t.used.len())
+    for i in 0..t.used.len() {
+        let s: u64 = slot(t.used[i])
+        let start: u64 = names.len()
+        if tab[s + 31] != 0 {
+            let l: u64 = word(tab, s + 8) * LONG_SIZE
+            names.push_bytes(long[l..long.find_byte(l, l + 128, ';')])
+        } else {
+            names.push_bytes(tab[s..tab.find_byte(s, s + 32, ';')])
+        }
+        rows.push(Total2 { name: start, len: names.len() - start, total: t.totals[i] })
+    }
+    Found { names, rows, bad: t.bad, full: t.full }
+}
+/// As many threads as `rest` + 1, each in its own task.
+priv fn work_all(rest: u64, input: Input, next_unit: std.sync.Atomic<u64>, mut all: Vec<Found>) needs { std.os.Libc, std.tasks.Tasks } fails { std.os.Errno } {
+    if rest == 0 {
+        all.push(work(input, next_unit)?)
+        return
+    }
+    scope {
+        let other = fork { work(input, next_unit)? }
+        let others = try work_all(rest - 1, input, next_unit, mut all)
+        all.push(std.tasks.Task.join(move other)?)
+        others?
+    }
+}
+
+@derive(Copy)
+priv struct Row { from: u64, name: u64, len: u64, total: Total }
+/// By UTF-16 units, as Java orders strings: what UTF-8 starts with 0xF0 and more comes before 0xEE and 0xEF.
+priv fn java_order(a: [u8], b: [u8]) -> Ordering {
+    for i in 0..std.num.min(a.len(), b.len()) {
+        if a[i] != b[i] { return rank(a[i]).cmp(rank(b[i])) }
+    }
+    a.len().cmp(b.len())
+}
+priv fn rank(c: u8) -> u32 { if c == 0xEE || c == 0xEF { c.to_u32() + 0x20 } else { c.to_u32() } }
+/// In tenths, half up, as the Java baseline and the winning entry; in steps, as they do it.
+priv fn mean(r: Total) -> i64 {
+    let x: f64 = r.sum.to_i64().to_f64() / 10.0 / r.n.to_f64() * 10.0
+    let f: f64 = x.floor() // not floor(x + 0.5): that sum rounds 0.49999999999999994 up to 1
+    f.to_i64() + (if x - f >= 0.5 { 1 } else { 0 })
+}
+priv fn put_tenths(mut out: std.bytes.Bytes, v: i64) {
+    if v < 0 { out.push_byte('-') }
+    let u: u64 = (if v < 0 { -v } else { v }).to_u64()
+    out.push_u64(u / 10)
+    out.push_byte('.')
+    out.push_byte('0' + (u % 10).to_u8())
+}
+@overflow(wrap)
+priv fn result(all: Vec<Found>) -> std.bytes.Bytes {
+    let names: Vec<u8> = Vec.with_capacity(1048576)
+    let rows: Vec<Total2> = []
+    for f in all {
+        let base: u64 = names.len()
+        names.push_bytes(f.names.view_of())
+        for r in f.rows { rows.push(Total2 { name: base + r.name, ..r }) }
+    }
+    let bytes: [u8] = names.view_of()
+    rows.sort_by { (a: Total2, b: Total2) -> Ordering => java_order(bytes[a.name..a.name + a.len], bytes[b.name..b.name + b.len]) }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(rows.len() * 40 + 16)
+    out.push_byte('{')
+    let i: u64 = 0
+    while i < rows.len() {
+        let r: Total2 = rows[i]
+        let name: [u8] = bytes[r.name..r.name + r.len]
+        let t: Total = r.total
+        if i > 0 { out.push_bytes(b", ") }
+        i += 1
+        while i < rows.len() && java_order(name, bytes[rows[i].name..rows[i].name + rows[i].len]) is .Equal {
+            let o: Total = rows[i].total
+            t = Total { n: t.n + o.n, sum: t.sum + o.sum, min: std.num.min(t.min, o.min), max: std.num.max(t.max, o.max) }
+            i += 1
+        }
+        out.push_bytes(name)
+        out.push_byte('=')
+        put_tenths(mut out, t.min.to_i64())
+        out.push_byte('/')
+        put_tenths(mut out, mean(t))
+        out.push_byte('/')
+        put_tenths(mut out, t.max.to_i64())
+    }
+    out.push_bytes(b"}\n")
+    out
+}
+
+@derive(Copy)
+priv enum Refused { Malformed, TooManyNames }
+
+priv fn solve(path: str) needs { std.os.Libc, std.tasks.Tasks } fails { std.os.Errno, Refused } {
+    let fd: std.os.Fd = std.os.open(path, std.os.O_RDONLY, 0)?
+    defer std.os.close_quiet(move fd)
+    let st: std.sys.CStat = fd.fstat()?
+    let input: Input = Input { fd: fd.borrow(), size: st.words[6].to_u64(), huge_pages: st.words[7].to_u64() >= 2097152 }
+    // as many threads as processors this process may use, but not more than there are units
+    let threads: u64 = std.num.clamp(std.tasks.Tasks.width(), 1, std.num.min(MAX_THREADS, input.size / UNIT + 1))
+    let next_unit: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    let all: Vec<Found> = []
+    work_all(threads - 1, input, next_unit, mut all)?
+    for f in all {
+        if f.bad { fail Refused.Malformed }
+        if f.full { fail Refused.TooManyNames }
+    }
+    std.os.write_raw_all(1, result(all))?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let args: Vec<str> = std.os.args()
+        if args.len() != 1 {
+            std.sys.Stdio.eprintln("usage: rows_safe FILE")
+            return 1
+        }
+        try { solve(args[0])?; 0 } catch {
+            Refused.Malformed => { std.sys.Stdio.eprintln("${args[0]}: malformed row"); 2 }
+            Refused.TooManyNames => { std.sys.Stdio.eprintln("${args[0]}: too many names"); 2 }
+            std.os.Errno { code } => { std.sys.Stdio.eprintln("${args[0]}: error $code"); 1 }
+        }
+    }
+}
