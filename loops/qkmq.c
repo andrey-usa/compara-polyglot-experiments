@@ -340,17 +340,9 @@ INLINE void rounds_of_eight(Table *t, i32 rounds, const int fetch, const int mov
     if (fetch) _mm_prefetch(p##i + AHEAD, 3); \
     V r = load(p##i);                         \
     u32 m = ends(r), m2 = m & (m - 1);        \
-    if (unlikely(!m2)) {                      \
-      u32 e;                                  \
-      k##i = long_row(t, p##i, r, &e);        \
-      rounds -= e >> 5;                       \
-      p##i += (u64)e + 1;                     \
-      HOLD(p##i);                             \
-    } else {                                  \
-      k##i = keep(r, table, _tzcnt_u32(m));   \
-      p##i += (u64)_tzcnt_u32(m2) + 1;        \
-      HOLD(p##i);                             \
-    }                                         \
+    k##i = keep(r, table, _tzcnt_u32(m));     \
+    p##i += (u64)_tzcnt_u32(m2) + 1;          \
+    HOLD(p##i);                               \
   }
 #define DIFFERS(i) _mm256_xor_si256(k##i, _mm256_load_si256((V *)(base + OFF(i))))
 #define COMPARE(i)                        \
@@ -399,7 +391,8 @@ INLINE void rounds_of_eight(Table *t, i32 rounds, const int fetch, const int mov
 
     // The temperatures, from the eight bytes before the end of the row: lo = .. .. .. c0, hi = c1 c2 '.' c4.
     // c1 is a digit, or '-' (then c0 is ';'), or ';' (then c0 belongs to the name).
-    a = quads(p0 - 9, p2 - 9, p1 - 9, p3 - 9), b = quads(p4 - 9, p6 - 9, p5 - 9, p7 - 9);
+#define TWO(i, j) _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_loadu_si128((X *)(p##i - 17))), _mm_loadu_si128((X *)(p##j - 17)), 1)
+    a = _mm256_unpackhi_epi64(TWO(0, 1), TWO(2, 3)), b = _mm256_unpackhi_epi64(TWO(4, 5), TWO(6, 7));
     V lo = DWORDS(a, b, 0x88), hi = DWORDS(a, b, 0xdd);
     // the sign: c0 as it is, or ';' turned into '-', or a byte that no name ends with
     V s = _mm256_broadcastsi128_si256(_mm_setr_epi8(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, -1, 0, '-' ^ ';', 0, 0));

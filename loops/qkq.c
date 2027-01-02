@@ -333,17 +333,9 @@ INLINE void rounds_of_eight(Table *t, i32 rounds, const int fetch, const int mov
     if (fetch) _mm_prefetch(p##i + AHEAD, 3); \
     V r = load(p##i);                         \
     u32 m = ends(r), m2 = m & (m - 1);        \
-    if (unlikely(!m2)) {                      \
-      u32 e;                                  \
-      k##i = long_row(t, p##i, r, &e);        \
-      rounds -= e >> 5;                       \
-      p##i += (u64)e + 1;                     \
-      HOLD(p##i);                             \
-    } else {                                  \
-      k##i = keep(r, table, _tzcnt_u32(m));   \
-      p##i += (u64)_tzcnt_u32(m2) + 1;        \
-      HOLD(p##i);                             \
-    }                                         \
+    k##i = keep(r, table, _tzcnt_u32(m));     \
+    p##i += (u64)_tzcnt_u32(m2) + 1;          \
+    HOLD(p##i);                               \
   }
 #define DIFFERS(i) _mm256_xor_si256(k##i, _mm256_load_si256((V *)(base + OFF(i))))
 #define COMPARE(i)                        \
@@ -360,17 +352,8 @@ INLINE void rounds_of_eight(Table *t, i32 rounds, const int fetch, const int mov
     _mm_store_si128(a, _mm256_castsi256_si128(new));                                                             \
     _mm_store_si128(b, _mm256_extracti128_si256(new, 1));                                                        \
   }
-#define ADD                                                                              \
-  {                                                                                      \
-    V one = _mm256_set1_epi32(1 << (SUM_BITS - 32)), neg = _mm256_sub_epi32(_mm256_setzero_si256(), x); \
-    V s1 = _mm256_unpacklo_epi32(x, one), s2 = _mm256_unpackhi_epi32(x, one);            \
-    V m1 = _mm256_unpacklo_epi32(x, neg), m2 = _mm256_unpackhi_epi32(x, neg);            \
-    ADD2(_mm256_unpacklo_epi64(s1, m1), 0, 1)                                            \
-    ADD2(_mm256_unpackhi_epi64(s1, m1), 2, 3)                                            \
-    ADD2(_mm256_unpacklo_epi64(s2, m2), 4, 5)                                            \
-    ADD2(_mm256_unpackhi_epi64(s2, m2), 6, 7)                                            \
-  }
-
+#define ADD { HOLD_VECTOR(x); V neg = _mm256_sub_epi32(_mm256_setzero_si256(), x), m1 = _mm256_unpacklo_epi32(x, neg); HOLD_VECTOR(m1); \
+    ADD2(_mm256_shuffle_epi32(m1, 0x40), 0, 1) ADD2(_mm256_shuffle_epi32(m1, 0xea), 2, 3) V m2 = _mm256_unpackhi_epi32(x, neg); ADD2(_mm256_shuffle_epi32(m2, 0x40), 4, 5) ADD2(_mm256_shuffle_epi32(m2, 0xea), 6, 7) }
   SPLIT(0) SPLIT(1) SPLIT(2) SPLIT(3) SPLIT(4) SPLIT(5) SPLIT(6) SPLIT(7)
   for (;;) {
     // the hash of the names, as the offsets of their slots
