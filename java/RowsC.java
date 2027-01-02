@@ -57,7 +57,7 @@ public final class RowsC {
     long n = U.getLong(result), slots = U.getLong(result + 8), used = U.getLong(result + 16), totals = U.getLong(result + 24), longs = U.getLong(result + 32);
     for (long i = 0; i < n; i++) {
       long key = slots + Integer.toUnsignedLong(U.getInt(used + i * 4)), t = totals + i * 24;
-      if (U.getByte(key + 31) != 0) key = longs + U.getInt(key + 8) * 160L; // the stand-in of a long name
+      if (U.getByte(key + 31) != 0) key = longs + U.getInt(key + 8) * 128L; // the stand-in of a long name
       int length = 0;
       for (byte b; (b = U.getByte(key + length)) != 0; length++) name[length] = b;
       all.add(new String(name, 0, length, StandardCharsets.UTF_8), U.getLong(t), U.getLong(t + 8), U.getInt(t + 16), U.getInt(t + 20));
