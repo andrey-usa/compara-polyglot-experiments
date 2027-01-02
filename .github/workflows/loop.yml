@@ -1,0 +1,30 @@
+name: loop
+
+# The main loop of the C program alone, in several forms.
+
+on:
+  push:
+    branches: [experiment-20]
+    paths: [loops/**, .github/workflows/loop.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  loop:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Run
+        shell: bash
+        run: |
+          cpu=$(lscpu | sed -n 's/^Model name: *//p' | head -1)
+          { lscpu | grep -E '^(Thread|L1d)'; loops/run.sh 7; } 2>&1 | tee out.txt
+          python3 -c 'import sys; print("::notice title=" + sys.argv[1] + "::" + open("out.txt").read()[:3500].replace("%", "%25").replace("\n", "%0A"))' "$cpu"
