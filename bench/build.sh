@@ -70,9 +70,10 @@ rows_blood() {
   mkdir -p "$SRC/blood28-tc" && tar -xzf "$SRC/blood28.tgz" -C "$SRC/blood28-tc"
   blood28 "$ROOT/blood" rows-blood
 }
-blood28() { # source name
+blood28() { # source, name, an edit
   export BLOOD_CC=$(command -v clang-20 || echo "$CLANG"); echo "with $BLOOD_CC"
   mkdir -p "$SRC/$2" && cp "$1"/*.blood "$SRC/$2/" && cd "$SRC/$2"
+  edit "${3:-}" rows.blood || return 1
   BLOOD_CPU=native "$SRC/blood28-tc/blood" build rows.main --release -o "$BIN/$2"
 }
 # Without Unsafe: this CPU and x86-64-v3, and without the checks of the rows. The casts between vectors came with Blood 0.0.29.
@@ -170,7 +171,8 @@ tah_blood_native() {
 ( one noahfalk noahfalk ) &
 java_all &
 ( one rows-zig zig rows-zig ReleaseFast; one rows-zig-checked zig rows-zig-checked ReleaseSafe; one rows-zig-before before rows-zig-before zig rows-zig ReleaseFast; one tah-zig tah_zig; one tah-zig-native tah_zig_native ) &
-( one rows-odin odin; one rows-odin-checked rows_odin rows-odin-checked; one rows-odin-before before rows-odin-before rows_odin rows-odin -no-bounds-check -disable-assert; clang20 > "$LOG/clang20.log" 2>&1 || echo "no clang-20"; one rows-blood rows_blood
+( one rows-odin odin; one rows-odin-checked rows_odin rows-odin-checked; one rows-odin-before before rows-odin-before rows_odin rows-odin -no-bounds-check -disable-assert; clang20 > "$LOG/clang20.log" 2>&1 || echo "no clang-20"; one rows-blood rows_blood; one rows-blood-read blood28 "$ROOT/blood" rows-blood-read '/^priv fn add2/,/^}/s/slot_of(\(.*\)) + \([0-9]*\)$/slot_read(\1) + \2/'
+  one rows-blood-safe-read rows_blood_safe rows-blood-safe-read native '/^priv fn add2/,/^}/s/slot_of(\(.*\)) + \([0-9]*\)$/slot_read(\1) + \2/'
   one rows-blood-safe-before before rows-blood-safe-before rows_blood_safe rows-blood-safe-old native
   one rows-blood-safe rows_blood_safe rows-blood-safe native; one rows-blood-safe-v3 rows_blood_safe rows-blood-safe-v3 x86-64-v3
   one rows-blood-safe-unchecked rows_blood_safe rows-blood-safe-unchecked native 's/^priv const CHECK: bool = true/priv const CHECK: bool = false/'

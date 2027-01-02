@@ -11,6 +11,8 @@ C = [
     ("rows-zig",       "zig",   ["{b}", "{data}"]),
     ("rows-odin",      "odin",  ["{b}", "{data}"]),
     ("rows-blood",     "blood", ["{b}", "{data}"]),
+    ("rows-blood-read", "blood", ["{b}", "{data}"]),
+    ("rows-blood-safe-read", "blood", ["{b}", "{data}"]),
     ("rows-rust-before", "rust", ["{b}", "{data}"]),
     ("rows-rust-safe-before", "rust", ["{b}", "{data}"]),
     ("rows-zig-before", "zig", ["{b}", "{data}"]),

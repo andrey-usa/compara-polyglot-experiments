@@ -190,6 +190,9 @@ priv fn plain(x: u64) -> u64 { (x.black_box() & 0x1fff_ffff_ffff) | 0x1000_0000_
 @inline(always) @overflow(wrap)
 priv fn region_of(id: u64) -> u64 { REGIONS + (id & 127) * REGION_SIZE }
 
+/// Eight numbers that a vector stores at once and that are read one by one: across the border of two cache lines that is slow on GitHub's processors.
+@derive(Copy) @align(32)
+priv struct Places { of: [u32; 8] }
 priv struct Table {
     id: u64,
     n: u32,
@@ -204,7 +207,7 @@ priv struct Table {
     waits: i32,
     p: [u32; 8],
     end: [u32; 8],
-    slots: [u32; 8], // the offsets of the slots of the lanes' names: as a field, so that each is read from a fixed place by an address in the instruction
+    slots: Places, // the offsets of the slots of the lanes' names: as a field, so that each is read from a fixed place by an address in the instruction
 }
 @derive(Copy)
 priv struct Key { key: simd<u8, 32>, e: u32 } // e: the offset of the last byte of the row
@@ -510,7 +513,7 @@ priv fn lookup(mut t: Table, p: [u32], back: u32) needs { std.Unsafe, Sys } {
         let i: u64 = todo.trailing_zeros().to_u64()
         todo = todo & (todo - 1)
         let row: Key = key_at(mut t, q[i])
-        t.slots[at(i)] = find(mut t, row.key)
+        t.slots.of[at(i)] = find(mut t, row.key)
     }
 }
 
@@ -545,7 +548,10 @@ priv fn split_quickly(base: u64, p: u64, rounds: i32) -> Step needs { std.Unsafe
 priv fn slot(base: u64, offset: u32) -> u64 { base + SLOTS + offset.to_u64() }
 /// The slot of lane i.
 @inline(always) @overflow(wrap)
-priv fn slot_of(t: Table, base: u64, i: u64) -> u64 { slot(base, t.slots[at(i)]) }
+priv fn slot_of(t: Table, base: u64, i: u64) -> u64 { slot(base, t.slots.of[at(i)]) }
+/// The same, read from memory in any case.
+@inline(always) @overflow(wrap)
+priv fn slot_read(t: Table, base: u64, i: u64) -> u64 { slot(base, t.slots.of[at(i)].black_box()) }
 /// The name of lane i against that of its slot.
 @inline(always)
 priv fn differs(t: Table, base: u64, k: simd<u8, 32>, i: u64) -> simd<u8, 32> needs { std.Unsafe } { k ^ load(slot_of(t, base, i)) }
@@ -614,7 +620,7 @@ priv fn numbers(lo: simd<u32, 8>, hi: simd<u32, 8>) -> simd<i32, 8> {
 @inline(always) @overflow(wrap)
 priv fn move_slot(mut t: Table, base: u64, i: u64) needs { std.Unsafe } {
     let by: u32 = word32(base + MOVES + word32(base + IN_GROUPS + i * 4).to_u64() * 4)
-    t.slots[i] = t.slots[i] ^ by
+    t.slots.of[i] = t.slots.of[i] ^ by
 }
 /// Rounds of eight rows, one per lane; every lane has at least ROW * rounds bytes left. The quick loop returns how many are left.
 /// quick: without a branch for long rows. With a name of up to 26 bytes the end of the row is among the first 33, so if it isn't among the 32 it is
@@ -651,7 +657,7 @@ priv fn rounds_of_eight(mut t: Table, fetch: bool, moved: bool, quick: bool, sta
         let n0: simd<u32, 8> = u64_to_u32(fold(s0.key, s2.key, s1.key, s3.key))
         let n1: simd<u32, 8> = u64_to_u32(fold(s4.key, s6.key, s5.key, s7.key))
         let h: simd<u32, 8> = (lower(n0, n1) ^ (upper(n0, n1) << std.simd.u32x8.splat(5))) * factor
-        t.slots = std.simd.u32x8.to_array((h >> shift) & mask)
+        t.slots.of = std.simd.u32x8.to_array((h >> shift) & mask)
         if moved {
             let g: simd<u32, 8> = (h ^ (h >> std.simd.u32x8.splat(15))) & std.simd.u32x8.splat(GROUPS - 1) // as in group()
             std.ffi.MutPtr.write(std.ffi.MutPtr.from_raw<simd<u32, 8>>(base + IN_GROUPS), g)
@@ -864,7 +870,7 @@ priv struct Input { fd: i32, size: u64, huge_pages: bool }
 /// Takes units of the file until none is left.
 @overflow(wrap)
 priv fn work(id: u64, input: Input, next_unit: std.sync.Atomic<u64>) -> Table needs { std.Unsafe, Sys } {
-    let t: Table = Table { id, n: 0, nlong: 0, bits: SMALL, factor: MUL, moved: false, wide: false, clashes: 0, patience: PATIENCE, wait: CALM, waits: CALM, p: [0u32; 8], end: [0u32; 8], slots: [0u32; 8] }
+    let t: Table = Table { id, n: 0, nlong: 0, bits: SMALL, factor: MUL, moved: false, wide: false, clashes: 0, patience: PATIENCE, wait: CALM, waits: CALM, p: [0u32; 8], end: [0u32; 8], slots: Places { of: [0u32; 8] } }
     let base: u64 = region_of(id)
     reserve(base, TOTALS)
     let _ = Sys.madvise(base, TOTALS, 14i32)

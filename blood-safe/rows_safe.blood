@@ -129,6 +129,9 @@ priv fn at(i: u64) -> u64 { (i & 1) * 4 + ((i >> 1) & 3) }
 
 @derive(Copy)
 priv struct Total { n: u64, sum: u64, min: i32, max: i32 }
+/// Eight numbers that a vector stores at once and that are read one by one: across the border of two cache lines that is slow on GitHub's processors.
+@derive(Copy) @align(32)
+priv struct Places { of: [u32; 8] }
 /// What belongs to a table apart from its slots.
 priv struct Names {
     used: Vec<u32>, // by name: its slot
@@ -148,8 +151,8 @@ priv struct Names {
     spare: u64, // written and never read, and so are
     keys: [simd<u8, 32>; 8],
     ends: [u64; 8],
-    slots: [u32; 8], // the offsets of the slots of the lanes' names
-    groups: [u32; 8],
+    slots: Places, // the offsets of the slots of the lanes' names
+    groups: Places,
     p: [u32; 8],
     end: [u32; 8],
 }
@@ -480,14 +483,14 @@ priv fn lookup(data: [u8], mut tab: [u8], mut long: [u8], mut t: Names, p: [u64;
         let r: simd<u8, 32> = load(data, q[i] + LEAD)
         let m: u32 = marks(r)
         let key: simd<u8, 32> = first(tab, r, m.trailing_zeros() & 31)
-        let bad: bool = m & (m - 1) == 0 || !none(key ^ load(tab, slot(t.slots[at(i)])))
+        let bad: bool = m & (m - 1) == 0 || !none(key ^ load(tab, slot(t.slots.of[at(i)])))
         todo = todo | ((if bad { 1u32 } else { 0u32 }) << i.to_u32())
     }
     while todo != 0 {
         let i: u64 = todo.trailing_zeros().to_u64()
         todo = todo & (todo - 1)
         let row: Key = key_at(data, tab, mut long, mut t, q[i])
-        t.slots[at(i)] = find(mut tab, mut t, row.key)
+        t.slots.of[at(i)] = find(mut tab, mut t, row.key)
     }
 }
 
@@ -520,7 +523,10 @@ priv fn split_quickly(data: [u8], tab: [u8], p: u64, rounds: i32) -> Step {
 @inline(always)
 priv fn slot(offset: u32) -> u64 { (offset & IN_SLOTS).to_u64() }
 @inline(always)
-priv fn slot_of(t: Names, i: u64) -> u64 { slot(t.slots[at(i)]) }
+priv fn slot_of(t: Names, i: u64) -> u64 { slot(t.slots.of[at(i)]) }
+/// The same, read from memory in any case.
+@inline(always) @overflow(wrap)
+priv fn slot_read(t: Names, i: u64) -> u64 { slot(t.slots.of[at(i)].black_box()) }
 /// The name of lane i against that of its slot.
 @inline(always)
 priv fn differs(tab: [u8], t: Names, k: simd<u8, 32>, i: u64) -> simd<u8, 32> { k ^ load(tab, slot_of(t, i)) }
@@ -596,7 +602,7 @@ priv fn numbers(lo: simd<u32, 8>, hi: simd<u32, 8>) -> Numbers {
 /// Another offset for the slot of a lane: what the group of its name says.
 @inline(always)
 priv fn move_slot(tab: [u8], mut t: Names, i: u64) {
-    t.slots[i] = t.slots[i] ^ std.bytes.load_u32_le(tab, MOVES + (t.groups[i] & (GROUPS - 1)).to_u64() * 4)
+    t.slots.of[i] = t.slots.of[i] ^ std.bytes.load_u32_le(tab, MOVES + (t.groups.of[i] & (GROUPS - 1)).to_u64() * 4)
 }
 /// Rounds of eight rows, one per lane; every lane has at least ROW * rounds bytes left. The quick loop returns how many are left.
 /// quick: without a branch for long rows. With a name of up to 26 bytes the end of the row is among the first 33, so if it isn't among the 32 it is
@@ -624,9 +630,9 @@ priv fn rounds_of_eight(data: [u8], mut tab: [u8], mut long: [u8], mut t: Names,
         let n0: simd<u32, 8> = u64_to_u32(fold(s0.key, s2.key, s1.key, s3.key))
         let n1: simd<u32, 8> = u64_to_u32(fold(s4.key, s6.key, s5.key, s7.key))
         let h: simd<u32, 8> = (lower(n0, n1) ^ (upper(n0, n1) << std.simd.u32x8.splat(5))) * factor
-        t.slots = std.simd.u32x8.to_array((h >> shift) & mask)
+        t.slots.of = std.simd.u32x8.to_array((h >> shift) & mask)
         if moved {
-            t.groups = std.simd.u32x8.to_array(h ^ (h >> std.simd.u32x8.splat(15))) // as in group()
+            t.groups.of = std.simd.u32x8.to_array(h ^ (h >> std.simd.u32x8.splat(15))) // as in group()
             rounds = rounds.black_box() // see below
             move_slot(tab, mut t, 0)
             move_slot(tab, mut t, 1)
@@ -840,7 +846,7 @@ priv struct Found { names: Vec<u8>, rows: Vec<Total2>, bad: bool, full: bool }
 
 /// The memory of a thread, and what it finds. Large zeroed blocks cost nothing until they are touched.
 priv fn work(input: Input, next_unit: std.sync.Atomic<u64>) -> Found needs { std.os.Libc } fails { std.os.Errno } {
-    let t: Names = Names { used: [], totals: [], nlong: 0, taken: [], bits: SMALL, factor: MUL, moved: false, wide: false, clashes: 0, patience: PATIENCE, wait: CALM, waits: CALM, bad: false, full: false, spare: 0, keys: [std.simd.u8x32.splat(0); 8], ends: [0u64; 8], slots: [0u32; 8], groups: [0u32; 8], p: [0u32; 8], end: [0u32; 8] }
+    let t: Names = Names { used: [], totals: [], nlong: 0, taken: [], bits: SMALL, factor: MUL, moved: false, wide: false, clashes: 0, patience: PATIENCE, wait: CALM, waits: CALM, bad: false, full: false, spare: 0, keys: [std.simd.u8x32.splat(0); 8], ends: [0u64; 8], slots: Places { of: [0u32; 8] }, groups: Places { of: [0u32; 8] }, p: [0u32; 8], end: [0u32; 8] }
     let table: Vec<u8> = Vec.zeroed_u8(ALIGN + TABLE_SIZE)
     let long: Vec<u8> = Vec.zeroed_u8(LONG_ALL)
     let buffer: Vec<u8> = Vec.zeroed_u8(TO_PAGE + SPAN + TAIL)
