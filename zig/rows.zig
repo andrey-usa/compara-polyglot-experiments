@@ -338,11 +338,33 @@ const Table = struct {
         for (old[0..n]) |*s| _ = t.find(s.key);
         @memcpy(t.totals[0..n], totals[0..n]);
     }
-    noinline fn newLong(t: *Table, i: usize, p: Row32, n: usize) void {
+    /// What the entry at i and a longer name of n bytes differ in.
+    inline fn differsLong(t: *Table, i: usize, n: usize, v: [4]V) V {
+        const q: Row32 = &t.long[i].name;
+        // The second half of the entry is looked at only for a name that has one, which spares a cache miss: else an entry that is the same so far has ended, too.
+        // By a mask, or the compiler makes a branch of it, which would be hard to foresee.
+        const zeros = @intFromPtr(&first128) + 128;
+        const rest: Row32 = @ptrFromInt(zeros +% ((@intFromPtr(q) + 64 -% zeros) & hold(@as(usize, 0) -% @intFromBool(n >= 64))));
+        return (load(q) ^ v[0]) | (load(q + 32) ^ v[1]) | (load(rest) ^ v[2]) | (load(rest + 32) ^ v[3]);
+    }
+    /// The entry of a longer name that is not at `first_place`, where its hash says. A new name gets one.
+    noinline fn findLong(t: *Table, p: Row32, n: usize, first_place: usize) usize {
         @branchHint(.cold);
-        t.nlong += 1;
-        if (t.nlong == longs / 2) fail("too many names");
-        @memcpy(t.long[i].name[0..n], p[0..n]);
+        var i = first_place;
+        var v: [4]V = undefined;
+        const m = @as(Row32, &first128) + 128 - n;
+        for (0..4) |k| v[k] = load(p + 32 * k) & load(m + 32 * k);
+        var tries: u32 = 1;
+        while (!none(t.differsLong(i, n, v))) : (tries += 1) {
+            if (word(&t.long[i].name) == 0) {
+                t.nlong += 1;
+                if (t.nlong == longs / 2) fail("too many names");
+                @memcpy(t.long[i].name[0..n], p[0..n]);
+                break;
+            }
+            i = (if (tries == 8) elsewhere(16, @bitCast(v)) else i + 1) & (longs - 1);
+        }
+        return i;
     }
     /// A row of more than 32 bytes, its first in r0. Returns the key that stands in for its name; e becomes the offset of its last byte.
     inline fn longRow(t: *Table, p: Row32, r0: V, e: *usize) V {
@@ -355,23 +377,9 @@ const Table = struct {
         inline for (0..4) |i| v[i] &= load(m + 32 * i);
         const hash = ((word(p) *% K ^ word(p + 8)) *% K ^ word(p + n - 8)) *% K;
         var i: usize = hash >> (64 - long_bits);
-        var tries: u32 = 1;
-        while (true) : (tries += 1) {
-            const q: Row32 = &t.long[i].name;
-            // The second half of the entry is looked at only for a name that has one, which spares a cache miss: else an entry that is the same so far has ended, too.
-            const rest = hold(if (n < 64) @as(Row32, &first128) + 128 else q + 64);
-            const x = (load(q) ^ v[0]) | (load(q + 32) ^ v[1]) | (load(rest) ^ v[2]) | (load(rest + 32) ^ v[3]);
-            if (!none(x)) {
-                @branchHint(.unlikely);
-                if (word(q) != 0) {
-                    i = (if (tries == 8) elsewhere(16, @bitCast(v)) else i + 1) & (longs - 1);
-                    continue;
-                }
-                t.newLong(i, p, n);
-            }
-            // made here and not kept in the entry, so that nothing has to wait for it
-            return @bitCast(Q{ hash, i, 0, 1 << 56 });
-        }
+        if (!none(t.differsLong(i, n, v))) i = t.findLong(p, n, i);
+        // made here and not kept in the entry, so that nothing has to wait for it
+        return @bitCast(Q{ hash, i, 0, 1 << 56 });
     }
     noinline fn keyAt(t: *Table, p: Row32, e: *usize) V {
         const r = load(p);

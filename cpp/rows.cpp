@@ -88,11 +88,11 @@ struct Total {
   i32 min = 9999, max = -9999;
   void operator+=(const Total &o) { n += o.n, sum += o.sum, min = std::min(min, o.min), max = std::max(max, o.max); }
   // Half up, as the Java baseline; in steps, so that no fused multiply-add changes a tie.
-  double mean() const {
+  i32 mean() const {
     double x = sum / 10.0 / n;
     x *= 10.0;
     double f = std::floor(x);
-    return (x - f >= 0.5 ? f + 1.0 : f) / 10.0;
+    return x - f >= 0.5 ? f + 1.0 : f;
   }
 };
 
@@ -627,8 +627,12 @@ bool java_order(const Row &a, const Row &b) {
   auto rank = [](u8 c) { return c == 0xEE || c == 0xEF ? c + 0x20 : c; };
   return std::lexicographical_compare(a.name.begin(), a.name.end(), b.name.begin(), b.name.end(), [&](u8 x, u8 y) { return rank(x) < rank(y); });
 }
-// One digit after the point; the values are tenths already.
-char *print(char *w, double v) { return std::to_chars(w, w + 16, v, std::chars_format::fixed, 1).ptr; }
+// Tenths, with one digit after the point.
+char *print(char *w, i32 v) {
+  if (v < 0) *w++ = '-', v = -v;
+  w = std::to_chars(w, w + 4, v / 10).ptr;
+  return *w++ = '.', *w++ = '0' + v % 10, w;
+}
 } // namespace
 
 int main(int argc, char **argv) {
@@ -643,23 +647,31 @@ int main(int argc, char **argv) {
     for (int i = 1; i < threads; i++) others.emplace_back(work, i);
     work(0);
   }
-  std::vector<Row> rows;
-  for (auto &t : tables) t->rows(rows);
-  std::sort(rows.begin(), rows.end(), java_order);
-  u64 m = 0;
-  for (const Row &r : rows) {
-    if (m && rows[m - 1].name == r.name) rows[m - 1].total += r.total;
-    else rows[m++] = r;
+  std::vector<Row> all, rows;
+  for (auto &t : tables) t->rows(all);
+  // The threads' names joined, through a table of their hashes, and then sorted: each name only once.
+  std::vector<u32> places(std::bit_ceil(2 * all.size() + 1024)); // in each the number of a row, plus one
+  for (const Row &r : all) {
+    u32 h = r.name.size();
+    for (u8 c : r.name) h = (h ^ c) * FIRST_FACTOR;
+    for (h ^= h >> 15;; h++) {
+      u32 &place = places[h & (places.size() - 1)];
+      if (!place) rows.push_back(r), place = rows.size();
+      else if (rows[place - 1].name == r.name) rows[place - 1].total += r.total;
+      else continue;
+      break;
+    }
   }
-  std::vector<char> out(m * 160 + 16);
+  std::sort(rows.begin(), rows.end(), java_order);
+  std::vector<char> out(rows.size() * 140 + 16);
   char *w = out.data();
   *w++ = '{';
-  for (u64 i = 0; i < m; i++) {
+  for (u64 i = 0; i < rows.size(); i++) {
     if (i) *w++ = ',', *w++ = ' ';
     w = std::copy(rows[i].name.begin(), rows[i].name.end(), w);
-    *w++ = '=', w = print(w, rows[i].total.min / 10.0);
+    *w++ = '=', w = print(w, rows[i].total.min);
     *w++ = '/', w = print(w, rows[i].total.mean());
-    *w++ = '/', w = print(w, rows[i].total.max / 10.0);
+    *w++ = '/', w = print(w, rows[i].total.max);
   }
   *w++ = '}', *w++ = '\n';
   for (char *q = out.data(); q < w;) {
