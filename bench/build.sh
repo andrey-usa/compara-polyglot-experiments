@@ -88,6 +88,12 @@ rows_blood_safe() { # name, CPU, an edit of the source
   edit "${3:-}" rows_safe.blood || return 1
   BLOOD_CPU=$2 "$SRC/blood29-tc/blood" build rows_safe.main --release -o "$BIN/$1"
 }
+blood_part() { # the same, from parts/
+  [ -x "$SRC/blood29-tc/blood" ] || blood29
+  export BLOOD_CC=$(command -v clang-20 || echo "$CLANG")
+  mkdir -p "$SRC/part-$1" && cp "$ROOT"/blood-safe/*.blood "$SRC/part-$1/" && cp "$ROOT/parts/$1.blood" "$SRC/part-$1/rows_safe.blood" && cd "$SRC/part-$1"
+  BLOOD_CPU=native "$SRC/blood29-tc/blood" build rows_safe.main --release -o "$BIN/rows-blood-safe-$1"
+}
 rows_rust_safe() { # the same; std::simd is not stable yet
   mkdir -p "$SRC/$1" && cp "$ROOT/rust/rows_safe.rs" "$SRC/$1/"; edit "${3:-}" "$SRC/$1/rows_safe.rs" || return 1
   RUSTC_BOOTSTRAP=1 rustc --edition 2021 -C opt-level=3 -C no-vectorize-slp -C target-cpu=$2 -C panic=abort -C codegen-units=1 -C relocation-model=static "$SRC/$1/rows_safe.rs" -o "$BIN/$1"
@@ -172,9 +178,9 @@ java_all &
 ( one rows-zig zig rows-zig ReleaseFast; one rows-zig-checked zig rows-zig-checked ReleaseSafe; one rows-zig-before before rows-zig-before zig rows-zig ReleaseFast; one tah-zig tah_zig; one tah-zig-native tah_zig_native ) &
 ( one rows-odin odin; one rows-odin-checked rows_odin rows-odin-checked; one rows-odin-before before rows-odin-before rows_odin rows-odin -no-bounds-check -disable-assert; clang20 > "$LOG/clang20.log" 2>&1 || echo "no clang-20"; one rows-blood rows_blood
   one rows-blood-safe-before before rows-blood-safe-before rows_blood_safe rows-blood-safe-old native
-  one rows-blood-safe-noq rows_blood_safe rows-blood-safe-noq native 's/if t.wait <= 0 \&\& !t.wide/if false \&\& !t.wide/'
-  one rows-blood-safe-marks rows_blood_safe rows-blood-safe-marks native 's/nearly_marks(r)$/marks(r)/'
-  one rows-blood-safe-s17 rows_blood_safe rows-blood-safe-s17 native 's/^priv const SMALL: u32 = 15/priv const SMALL: u32 = 17/'
+  one rows-blood-safe-a blood_part a
+  one rows-blood-safe-d blood_part d
+  one rows-blood-safe-f blood_part f
   one rows-blood-safe rows_blood_safe rows-blood-safe native; one rows-blood-safe-v3 rows_blood_safe rows-blood-safe-v3 x86-64-v3
   one rows-blood-safe-unchecked rows_blood_safe rows-blood-safe-unchecked native 's/^priv const CHECK: bool = true/priv const CHECK: bool = false/'
   # one way to the file only, and copied to an address 16 bytes into a page

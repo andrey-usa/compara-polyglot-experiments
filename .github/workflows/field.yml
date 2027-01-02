@@ -27,7 +27,7 @@ jobs:
         shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
     env:
       ROUNDS: 9
-      ONLY: rows-c rows-blood-safe rows-blood-safe-before rows-blood-safe-noq rows-blood-safe-marks rows-blood-safe-s17 rows-blood-safe-v3 austindonisan
+      ONLY: rows-c rows-blood-safe rows-blood-safe-before rows-blood-safe-a rows-blood-safe-d rows-blood-safe-f austindonisan
       WANT: EPYC 7763
     steps:
       - uses: actions/checkout@v7
