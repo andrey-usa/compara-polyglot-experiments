@@ -49,14 +49,16 @@ enum {
   HUGE = 2 << 20,
   AHEAD = 384, // how far to prefetch in a mapped file: the table's cache misses make the processor's own prefetching lose its way
   PIECE = 70000, // what a lane gets at a time; no power of two, or the lanes would compete for the same cache sets
-  SUM_BITS = 36,
   BIAS = 1000, // keeps the sums above zero
+  CALM = 256,  // after so many rounds without a surprise the quick loop is tried
+  QUICK = 1024, // and how many it runs before its places in the file are kept
+  ROW = 33,    // the most that a round takes of a lane, except for longer rows, which it counts
 };
 #define MUL 0x9E3779B1u // the first factor
 
 typedef struct {
-  u64 sum; // count << 36 | sum of (t + 1000)
-  i32 min; // lowest of t + 1000 and of -(t + 1000)
+  u64 sum; // of (t + 1000) << 32 | (1000 - t), which gives the sum of t and the count: see flush
+  i32 min; // lowest of t + 1000 and of 1000 - t
   i32 neg;
 } Acc;
 typedef struct {
@@ -79,6 +81,8 @@ typedef struct {
   u32 clashes, patience; // rows that were not where their hash says, since the last arrangement, and how many are put up with
   u32 *used;
   Total *totals;
+  i32 wait, waits; // rounds to go without a surprise before the quick loop is tried again
+  int wide;        // a name of 27 bytes is known, for which it can't be used
   const u8 *p[8], *end[8];
 } Table;
 
@@ -127,9 +131,10 @@ INLINE V fold(V a, V c, V b, V d) {
   V x = _mm256_inserti128_si256(a, _mm256_castsi256_si128(b), 1), y = _mm256_inserti128_si256(c, _mm256_castsi256_si128(d), 1);
   return _mm256_xor_si256(_mm256_unpacklo_epi64(x, y), _mm256_unpackhi_epi64(x, y));
 }
-INLINE V quads(const u8 *a, const u8 *c, const u8 *b, const u8 *d) {
-  __m128d x = _mm_loadh_pd(_mm_load_sd((double *)a), (double *)c), y = _mm_loadh_pd(_mm_load_sd((double *)b), (double *)d);
-  return _mm256_castpd_si256(_mm256_insertf128_pd(_mm256_castpd128_pd256(x), y, 1));
+// The eight bytes before the '\n' of four rows, given the starts of the next rows: a c b d.
+INLINE V ends_of(const u8 *a, const u8 *b, const u8 *c, const u8 *d) {
+#define TWO(a, b) _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_loadu_si128((X *)(a - 17))), _mm_loadu_si128((X *)(b - 17)), 1)
+  return _mm256_unpackhi_epi64(TWO(a, b), TWO(c, d));
 }
 #define DWORDS(a, b, i) _mm256_castps_si256(_mm256_shuffle_ps(_mm256_castsi256_ps(a), _mm256_castsi256_ps(b), i))
 #define AT(i) (((i) & 1) * 4 + ((i) >> 1)) // where lane i stands in the vectors: 0 2 4 6 1 3 5 7
@@ -160,6 +165,7 @@ APART u32 find(Table *t, V k) {
     if (t->n == MAX_NAMES) fail("too many names");
     _mm256_store_si256((V *)s->key, k);
     s->acc[0] = s->acc[1] = (Acc){0, INT32_MAX, INT32_MAX};
+    t->wide |= k[3] >> 56 == 0 && (k[3] >> 16 & 255);
     t->used[t->n] = h;
     t->totals[t->n++] = (Total){0, 0, 9999, -9999};
     return h;
@@ -277,11 +283,11 @@ APART const u8 *one_row(Table *t, const u8 *p) {
   p += e;
   i32 v = (p[-3] - '0') * 10 + p[-1] - '0', negative = p[-4] == '-';
   if (!negative && p[-4] != ';') v += (p[-4] - '0') * 100, negative = p[-5] == '-';
-  v = BIAS + (negative ? -v : v);
+  if (negative) v = -v;
   Acc *a = ((Slot *)(t->base + h))->acc;
-  a->sum += v | 1ull << SUM_BITS;
-  if (v < a->min) a->min = v;
-  if (-v < a->neg) a->neg = -v;
+  a->sum += (u64)(BIAS + v) << 32 | (u32)(BIAS - v);
+  if (BIAS + v < a->min) a->min = BIAS + v;
+  if (BIAS - v < a->neg) a->neg = BIAS - v;
   return p + 1;
 }
 // The start of the row that ends before p.
@@ -314,9 +320,12 @@ APART void lookup(Table *t, const u8 *const *p, int back, u32 *off) {
   }
 }
 
-// Rounds of eight rows, one per lane; every lane has at least 32 * rounds bytes left.
-// fetch: of a mapped file; moved: with `move`. The hash comes before the temperatures: the other way round takes 3 to 6% longer.
-INLINE void rounds_of_eight(Table *t, i32 rounds, const int fetch, const int moved) {
+// Rounds of eight rows, one per lane; every lane has at least ROW * rounds bytes left. Returns how many were done.
+// fetch: of a mapped file; moved: with `move`.
+// quick: without a branch for long rows. With a name of up to 26 bytes the end of the row is among the first 33, so if it isn't among the 32 it is the
+// next. A longer name leads anywhere, but is in no slot while `wide` isn't set; on a name that isn't in its slot the quick loop ends. The hash comes before the temperatures: the other way round takes 3 to 6% longer.
+INLINE i32 rounds_of_eight(Table *t, const i32 todo, const int fetch, const int moved, const int quick) {
+  i32 rounds = todo;
   u8 *const base = t->base;
   u32 off[8] __attribute__((aligned(32))), groups[8] __attribute__((aligned(32)));
   const u8 *p0 = t->p[0], *p1 = t->p[1], *p2 = t->p[2], *p3 = t->p[3], *p4 = t->p[4], *p5 = t->p[5], *p6 = t->p[6], *p7 = t->p[7];
@@ -332,7 +341,7 @@ INLINE void rounds_of_eight(Table *t, i32 rounds, const int fetch, const int mov
     if (fetch) _mm_prefetch(p##i + AHEAD, 3); \
     V r = load(p##i);                         \
     u32 m = ends(r), m2 = m & (m - 1);        \
-    if (unlikely(!m2)) {                      \
+    if (!quick && unlikely(!m2)) {            \
       u32 e;                                  \
       k##i = long_row(t, p##i, r, &e);        \
       rounds -= e >> 5;                       \
@@ -359,15 +368,17 @@ INLINE void rounds_of_eight(Table *t, i32 rounds, const int fetch, const int mov
     _mm_store_si128(a, _mm256_castsi256_si128(new));                                                             \
     _mm_store_si128(b, _mm256_extracti128_si256(new, 1));                                                        \
   }
-#define ADD                                                                              \
-  {                                                                                      \
-    V one = _mm256_set1_epi32(1 << (SUM_BITS - 32)), neg = _mm256_sub_epi32(_mm256_setzero_si256(), x); \
-    V s1 = _mm256_unpacklo_epi32(x, one), s2 = _mm256_unpackhi_epi32(x, one);            \
-    V m1 = _mm256_unpacklo_epi32(x, neg), m2 = _mm256_unpackhi_epi32(x, neg);            \
-    ADD2(_mm256_unpacklo_epi64(s1, m1), 0, 1)                                            \
-    ADD2(_mm256_unpackhi_epi64(s1, m1), 2, 3)                                            \
-    ADD2(_mm256_unpacklo_epi64(s2, m2), 4, 5)                                            \
-    ADD2(_mm256_unpackhi_epi64(s2, m2), 6, 7)                                            \
+#define ADD                                                                                                              \
+  {                                                                                                                      \
+    V neg = _mm256_sub_epi32(_mm256_set1_epi32(BIAS), x);                                                                \
+    x = _mm256_add_epi32(x, _mm256_set1_epi32(BIAS));                                                                    \
+    V low = _mm256_unpacklo_epi32(x, neg);                                                                               \
+    HOLD_VECTOR(low); /* else clang runs out of registers */                                                             \
+    ADD2(_mm256_shuffle_epi32(low, 0x41), 0, 1)                                                                          \
+    ADD2(_mm256_shuffle_epi32(low, 0xeb), 2, 3)                                                                          \
+    V high = _mm256_unpackhi_epi32(x, neg);                                                                              \
+    ADD2(_mm256_shuffle_epi32(high, 0x41), 4, 5)                                                                         \
+    ADD2(_mm256_shuffle_epi32(high, 0xeb), 6, 7)                                                                         \
   }
 
   SPLIT(0) SPLIT(1) SPLIT(2) SPLIT(3) SPLIT(4) SPLIT(5) SPLIT(6) SPLIT(7)
@@ -392,7 +403,7 @@ INLINE void rounds_of_eight(Table *t, i32 rounds, const int fetch, const int mov
 
     // The temperatures, from the eight bytes before the end of the row: lo = .. .. .. c0, hi = c1 c2 '.' c4.
     // c1 is a digit, or '-' (then c0 is ';'), or ';' (then c0 belongs to the name).
-    a = quads(p0 - 9, p2 - 9, p1 - 9, p3 - 9), b = quads(p4 - 9, p6 - 9, p5 - 9, p7 - 9);
+    a = ends_of(p0, p1, p2, p3), b = ends_of(p4, p5, p6, p7);
     V lo = DWORDS(a, b, 0x88), hi = DWORDS(a, b, 0xdd);
     // the sign: c0 as it is, or ';' turned into '-', or a byte that no name ends with
     V s = _mm256_broadcastsi128_si256(_mm_setr_epi8(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, -1, 0, '-' ^ ';', 0, 0));
@@ -400,24 +411,41 @@ INLINE void rounds_of_eight(Table *t, i32 rounds, const int fetch, const int mov
     V v = _mm256_broadcastsi128_si256(_mm_setr_epi8(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 0, 0, 0, 0, 0, 0));
     v = _mm256_maddubs_epi16(_mm256_shuffle_epi8(v, hi), _mm256_set1_epi32(0x01000a64));
     v = _mm256_madd_epi16(v, _mm256_or_si256(s, _mm256_set1_epi16(1)));
-    x = _mm256_add_epi32(v, _mm256_set1_epi32(BIAS));
+    x = v;
 
     d = DIFFERS(0);
     if (--rounds <= 0) break;
     SPLIT(0) COMPARE(1) SPLIT(1) COMPARE(2) SPLIT(2) COMPARE(3) SPLIT(3) COMPARE(4) SPLIT(4) COMPARE(5) SPLIT(5) COMPARE(6) SPLIT(6) COMPARE(7) SPLIT(7)
-    if (unlikely(!_mm256_testz_si256(d, d))) lookup(t, ALL, 2, off);
+    if (unlikely(!_mm256_testz_si256(d, d))) {
+      if (quick) return todo - 1 - rounds;
+      lookup(t, ALL, 2, off);
+    }
     ADD
   }
   COMPARE(1) COMPARE(2) COMPARE(3) COMPARE(4) COMPARE(5) COMPARE(6) COMPARE(7)
-  if (!_mm256_testz_si256(d, d)) lookup(t, ALL, 1, off);
+  if (!_mm256_testz_si256(d, d)) {
+    if (quick) return todo - 1;
+    lookup(t, ALL, 1, off);
+  }
   ADD
   memcpy(t->p, ALL, sizeof t->p);
+  return todo;
 }
-APART void run(Table *t, i32 rounds) { rounds_of_eight(t, rounds, 0, 0); }
-APART void run_fetching(Table *t, i32 rounds) { rounds_of_eight(t, rounds, 1, 0); }
-APART void run_moved(Table *t, i32 rounds) { rounds_of_eight(t, rounds, 0, 1); }
-APART void run_moved_fetching(Table *t, i32 rounds) { rounds_of_eight(t, rounds, 1, 1); }
+#define RUN(name, ...) APART i32 name(Table *t, i32 rounds) { return rounds_of_eight(t, rounds, __VA_ARGS__); }
+RUN(run, 0, 0, 0) RUN(run_fetching, 1, 0, 0) RUN(run_moved, 0, 1, 0) RUN(run_moved_fetching, 1, 1, 0)
+RUN(quick, 0, 0, 1) RUN(quick_fetching, 1, 0, 1) RUN(quick_moved, 0, 1, 1) RUN(quick_moved_fetching, 1, 1, 1)
+static i32 (*const RUNS[2][2][2])(Table *, i32) = {{{run, run_fetching}, {run_moved, run_moved_fetching}}, {{quick, quick_fetching}, {quick_moved, quick_moved_fetching}}};
 
+// The start of the row that is n rows after the one at p.
+INLINE const u8 *skip(const u8 *p, u32 n) {
+  for (; n; p += 32) {
+    u32 m = _mm256_movemask_epi8(_mm256_cmpeq_epi8(load(p), _mm256_set1_epi8('\n'))), here = __builtin_popcount(m);
+    if (here < n) { n -= here; continue; }
+    while (--n) m &= m - 1;
+    return p + _tzcnt_u32(m) + 1;
+  }
+  return p;
+}
 // The first row that starts at p or later, or `to`: the last row may lack its '\n'.
 INLINE const u8 *row_after(const u8 *p, const u8 *to) {
   const u8 *e = memchr(p - 1, '\n', to - p + 1);
@@ -430,7 +458,7 @@ APART void scan(Table *t, int fetch, const u8 *from, const u8 *to) {
   for (int i = 0; i < 8; i++) p[i] = end[i] = to;
   for (;;) {
     for (int i = 0; i < 8; i++) {
-      while (LEFT(i) < 32) { // no round takes more of a lane than that, except for long rows, which it counts
+      while (LEFT(i) < ROW) {
         while (p[i] < end[i]) p[i] = one_row(t, p[i]);
         if (next < to) {
           p[i] = row_after(next, to);
@@ -448,24 +476,34 @@ APART void scan(Table *t, int fetch, const u8 *from, const u8 *to) {
     }
     i64 least = LEFT(0);
     for (int i = 1; i < 8; i++) if (LEFT(i) < least) least = LEFT(i);
-    (t->move ? fetch ? run_moved_fetching : run_moved : fetch ? run_fetching : run)(t, least / 32);
+    int quick = t->wait <= 0 && !t->wide;
+    i32 rounds = least / ROW;
+    if (quick && rounds > QUICK) rounds = QUICK;
+    u32 clashes = t->clashes;
+    i32 done = RUNS[quick][t->move != 0][fetch](t, rounds);
+    if (done < rounds) { // only the quick loop: the rows after those are for the other
+      for (int i = 0; i < 8; i++) p[i] = skip(p[i], done);
+      if (t->waits < 1 << 29) t->waits *= 2;
+      t->wait = t->waits;
+    } else if (!quick) t->wait = t->clashes == clashes ? t->wait - rounds : t->waits;
     if (t->clashes > t->patience) arrange(t), t->clashes = 0, t->patience *= 2;
   }
 rest:
   for (int i = 0; i < 8; i++) while (p[i] < end[i]) p[i] = one_row(t, p[i]);
 }
-// Moves the sums to the totals, before a sum can run over.
+// Moves the sums to the totals, before one can run over. With n rows and x the sum of their t + 1000, a sum is x * 2^32 + 2000 * n - x:
+// divided by 2^32 - 1 that gives x, and 2000 * n as the rest, as long as both are smaller, for 2.1 million rows.
 static void flush(Table *t) {
   for (u32 i = 0; i < t->n; i++) {
     Total *s = &t->totals[i];
     Acc *a = ((Slot *)(t->base + t->used[i]))->acc;
     for (int j = 0; j < 2; j++) {
-      i64 n = a[j].sum >> SUM_BITS;
-      if (!n) continue;
+      if (!a[j].sum) continue;
+      i64 x = a[j].sum / UINT32_MAX, n = a[j].sum % UINT32_MAX / (2 * BIAS);
       s->n += n;
-      s->sum += (i64)(a[j].sum & ((1ull << SUM_BITS) - 1)) - n * BIAS;
+      s->sum += x - n * BIAS;
       if (a[j].min - BIAS < s->min) s->min = a[j].min - BIAS;
-      if (-a[j].neg - BIAS > s->max) s->max = -a[j].neg - BIAS;
+      if (BIAS - a[j].neg > s->max) s->max = BIAS - a[j].neg;
       a[j].sum = 0;
     }
   }
@@ -508,7 +546,7 @@ static void *work(void *arg) {
   t->base = reserve(bytes, 0);
   madvise(t->base, bytes, MADV_HUGEPAGE);
   t->longs = (Long *)(t->base + slots);
-  t->bits = SMALL, t->factor = MUL, t->patience = 500;
+  t->bits = SMALL, t->factor = MUL, t->patience = 500, t->wait = t->waits = CALM;
   t->used = malloc(MAX_NAMES * sizeof *t->used);
   t->totals = malloc(MAX_NAMES * sizeof *t->totals);
   u8 *m = reserve(UNIT + HUGE, HUGE), *b = reserve(2 * HUGE, 0);
@@ -529,7 +567,7 @@ static void *work(void *arg) {
       i64 time = now() - start;
       if (time < best[fetch]) best[fetch] = time;
     }
-    if ((done += UNIT) >= 128 << 20) flush(t), done = 0;
+    if ((done += UNIT) >= 2 * UNIT) flush(t), done = 0; // at most 2.8 million rows, half of them in each sum
   }
   flush(t);
   return 0;
