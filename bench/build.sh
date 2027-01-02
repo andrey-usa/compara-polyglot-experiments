@@ -77,7 +77,7 @@ rows_blood_safe() { # name, CPU, an edit of the source
 }
 rows_rust_safe() { # the same; std::simd is not stable yet
   mkdir -p "$SRC/$1" && cp "$ROOT/rust/rows_safe.rs" "$SRC/$1/"; edit "${3:-}" "$SRC/$1/rows_safe.rs" || return 1
-  RUSTC_BOOTSTRAP=1 rustc --edition 2021 -C opt-level=3 -C target-cpu=$2 -C panic=abort -C codegen-units=1 -C relocation-model=static "$SRC/$1/rows_safe.rs" -o "$BIN/$1"
+  RUSTC_BOOTSTRAP=1 rustc --edition 2021 -C opt-level=3 -C no-vectorize-slp -C target-cpu=$2 -C panic=abort -C codegen-units=1 -C relocation-model=static "$SRC/$1/rows_safe.rs" -o "$BIN/$1"
 }
 edit() { # an edit that changes nothing is an error
   [ -z "$1" ] || { cp "$2" "$2.before"; sed -i "$1" "$2"; ! cmp -s "$2" "$2.before" && rm "$2.before"; }
