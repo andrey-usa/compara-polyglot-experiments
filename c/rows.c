@@ -177,30 +177,30 @@ APART u32 find(Table *t, V k) {
   }
 }
 // The factor that puts the fewest of these names in the slot of another.
-static u32 best_factor(const V *key, u32 n, u32 bits) {
+static u32 best_factor(const Slot *old, u32 n, u32 bits) {
   u8 *taken = malloc(1 << bits);
   u32 best = MUL, least = ~0u, f = MUL;
   for (int tries = 0; tries < 100 && least; tries++, f = f * 0x915F77F5u | 1) {
     u32 clashes = 0;
     memset(taken, 0, 1 << bits);
-    for (u32 i = 0; i < n && clashes < least; i++) clashes += taken[folded(key[i]) * f >> (32 - bits)]++ > 0;
+    for (u32 i = 0; i < n && clashes < least; i++) clashes += taken[folded(load(old[i].key)) * f >> (32 - bits)]++ > 0;
     if (clashes < least) least = clashes, best = f;
   }
   free(taken);
   return best;
 }
 // For each group of names, how far to move its slots so that no two names share one: first the large groups, while there is room.
-static u32 *best_moves(const V *key, u32 n, u32 bits, u32 f) {
+static u32 *best_moves(const Slot *old, u32 n, u32 bits, u32 f) {
   static __thread u32 move[GROUPS] __attribute__((aligned(64)));
   u32 *start = calloc(GROUPS + 2, 4), *at = malloc(n * 4), largest = 0;
   u8 *taken = calloc(1 << bits, 1);
-  for (u32 i = 0; i < n; i++) start[group(folded(key[i]) * f) + 2]++;
+  for (u32 i = 0; i < n; i++) start[group(folded(load(old[i].key)) * f) + 2]++;
   for (u32 g = 2; g < GROUPS + 2; g++) {
     if (start[g] > largest) largest = start[g];
     start[g] += start[g - 1];
   }
   for (u32 i = 0; i < n; i++) {
-    u32 x = folded(key[i]) * f;
+    u32 x = folded(load(old[i].key)) * f;
     at[start[group(x) + 1]++] = x >> (32 - bits);
   }
   for (u32 size = largest < 32 ? largest : 32; size; size--)
@@ -242,22 +242,20 @@ APART __attribute__((cold)) void arrange(Table *t) {
   u32 n = t->n;
   flush(t); // `move` changes the form of the sums
   Slot *old = aligned_alloc(64, n * sizeof(Slot));
-  V *key = aligned_alloc(64, n * sizeof(Slot));
   Total *totals = malloc(n * sizeof(Total));
   memcpy(totals, t->totals, n * sizeof(Total));
   for (u32 i = 0; i < n; i++) {
     Slot *s = (Slot *)(t->base + t->used[i]);
     old[i] = *s;
-    key[i] = load(s->key);
     memset(s, 0, sizeof(Slot));
   }
   t->bits = n > MANY ? LARGE : SMALL;
-  t->factor = n > FEW ? MUL : best_factor(key, n, t->bits);
-  t->move = n > FEW ? best_moves(key, n, t->bits, t->factor) : 0;
+  t->factor = n > FEW ? MUL : best_factor(old, n, t->bits);
+  t->move = n > FEW ? best_moves(old, n, t->bits, t->factor) : 0;
   t->n = 0;
-  for (u32 i = 0; i < n; i++) memcpy(((Slot *)(t->base + find(t, key[i])))->acc, old[i].acc, sizeof old[i].acc);
+  for (u32 i = 0; i < n; i++) memcpy(((Slot *)(t->base + find(t, load(old[i].key))))->acc, old[i].acc, sizeof old[i].acc);
   memcpy(t->totals, totals, n * sizeof(Total));
-  free(old), free(key), free(totals);
+  free(old), free(totals);
 }
 APART __attribute__((cold)) void new_long(Table *t, Long *s, const u8 *p, u32 n) {
   if (++t->nlong == LONGS / 2) fail("too many names");
@@ -607,13 +605,21 @@ static int java_order(const void *a, const void *b) {
     if (x->name[i] != y->name[i]) return rank(x->name[i]) - rank(y->name[i]);
   return (int)x->len - (int)y->len;
 }
-// Half up, as the Java baseline and the winning entry; in steps, so that no fused
+// The mean in tenths, half up, as the Java baseline and the winning entry; in steps, so that no fused
 // multiply-add changes a tie.
-static double mean(const Total *t) {
+static i32 mean(const Total *t) {
   double x = t->sum / 10.0 / t->n;
   x *= 10.0;
   double f = __builtin_floor(x); // not floor(x + 0.5): that sum rounds 0.49999999999999994 up to 1
-  return (x - f >= 0.5 ? f + 1.0 : f) / 10.0;
+  return x - f >= 0.5 ? f + 1.0 : f;
+}
+// Tenths, with one digit after the point.
+static char *print(char *w, i32 v) {
+  if (v < 0) *w++ = '-', v = -v;
+  if (v > 999) *w++ = '0' + v / 1000;
+  if (v > 99) *w++ = '0' + v / 100 % 10;
+  *w++ = '0' + v / 10 % 10, *w++ = '.', *w++ = '0' + v % 10;
+  return w;
 }
 
 int main(int argc, char **argv) {
@@ -631,28 +637,45 @@ int main(int argc, char **argv) {
   u32 n = tables[0].n, m = 0;
   for (int i = 1; i < threads; i++) pthread_join(ids[i], 0), n += tables[i].n;
 
-  Row *rows = malloc((n + 1) * sizeof(Row)), *r = rows;
+  // The threads' names joined, through a table of their hashes, and then sorted: each name only once.
+  u32 places = 1024;
+  while (places < 2 * n) places *= 2;
+  Row *rows = malloc((n + 1) * sizeof(Row));
+  u32 *at = calloc(places, sizeof *at); // the number of a row, plus one
   for (int i = 0; i < threads; i++)
-    for (u32 j = 0; j < tables[i].n; j++, r++) {
+    for (u32 j = 0; j < tables[i].n; j++) {
       const u8 *name = tables[i].base + tables[i].used[j];
       if (name[31]) name = tables[i].longs[*(u32 *)(name + 8)].name;
-      *r = (Row){name, strlen((char *)name), tables[i].totals[j]};
+      u32 len = strlen((char *)name), h = len;
+      for (u32 k = 0; k < len; k++) h = (h ^ name[k]) * MUL;
+      for (h ^= h >> 15;; h++) {
+        u32 *place = &at[h & (places - 1)];
+        if (!*place) {
+          rows[m++] = (Row){name, len, tables[i].totals[j]};
+          *place = m;
+          break;
+        }
+        Row *r = &rows[*place - 1];
+        if (r->len != len || memcmp(r->name, name, len)) continue;
+        Total *a = &r->t, *b = &tables[i].totals[j];
+        a->n += b->n, a->sum += b->sum;
+        if (b->min < a->min) a->min = b->min;
+        if (b->max > a->max) a->max = b->max;
+        break;
+      }
     }
-  qsort(rows, n, sizeof(Row), java_order);
-  for (u32 i = 0; i < n; i++) {
-    if (!m || java_order(&rows[m - 1], &rows[i])) {
-      rows[m++] = rows[i];
-      continue;
-    }
-    Total *a = &rows[m - 1].t, *b = &rows[i].t;
-    a->n += b->n, a->sum += b->sum;
-    if (b->min < a->min) a->min = b->min;
-    if (b->max > a->max) a->max = b->max;
-  }
+  qsort(rows, m, sizeof(Row), java_order);
   char *out = malloc(m * 140ull + 16), *w = out;
   *w++ = '{';
-  for (u32 i = 0; i < m; i++) w += sprintf(w, "%s%.*s=%.1f/%.1f/%.1f", i ? ", " : "", rows[i].len, rows[i].name, rows[i].t.min / 10.0, mean(&rows[i].t), rows[i].t.max / 10.0);
-  w += sprintf(w, "}\n");
+  for (u32 i = 0; i < m; i++) {
+    const Row *q = &rows[i];
+    if (i) *w++ = ',', *w++ = ' ';
+    memcpy(w, q->name, q->len), w += q->len;
+    *w++ = '=', w = print(w, q->t.min);
+    *w++ = '/', w = print(w, mean(&q->t));
+    *w++ = '/', w = print(w, q->t.max);
+  }
+  *w++ = '}', *w++ = '\n';
   for (char *q = out; q < w;) {
     ssize_t k = write(1, q, w - q);
     if (k < 0) fail("write");
