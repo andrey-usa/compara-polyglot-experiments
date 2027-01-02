@@ -2,7 +2,7 @@ name: field
 
 # One small program in C, Rust, Zig, Odin, Blood and Java, beside the fastest public ones. Every
 # shard is a machine of its own: it builds, generates its data and measures everything
-# itself, so numbers are only compared inside a shard. Runners differ: shards 1-8 measure
+# itself, so numbers are only compared inside a shard. Runners differ: shards 1-10 measure
 # whatever they get, the others go on only on the CPU in $WANT and stop at once elsewhere.
 
 on:
@@ -27,7 +27,7 @@ jobs:
         shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
     env:
       ROUNDS: 15
-      ONLY: rows-c rows-c-before rows-c-a rows-c-b rows-cpp
+      ONLY: rows-c rows-c-before rows-c-a rows-c-b rows-cpp austindonisan
       WANT: EPYC 7763
     steps:
       - uses: actions/checkout@v7
@@ -39,7 +39,7 @@ jobs:
         run: |
           cpu=$(lscpu | sed -n 's/^Model name: *//p' | head -1)
           echo "cpu=$cpu" >> "$GITHUB_OUTPUT"
-          if [ ${{ matrix.shard }} -le 8 ] || [[ "$cpu" == *"$WANT"* ]]; then echo "go=1" >> "$GITHUB_OUTPUT"; fi
+          if [ ${{ matrix.shard }} -le 10 ] || [[ "$cpu" == *"$WANT"* ]]; then echo "go=1" >> "$GITHUB_OUTPUT"; fi
           {
             echo "$cpu"
             lscpu | grep -E '^(CPU\(s\)|Thread|L2|L3)'
