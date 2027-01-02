@@ -85,7 +85,7 @@ typedef struct {
   i32 wait, waits; // rounds to go without a surprise before the quick loop is tried again
   int wide;        // a name of 27 bytes is known, for which it can't be used
   const u8 *p[8], *end[8];
-} __attribute__((aligned(128))) Table; // the threads write to theirs all the time: none may share a cache line with another
+} Table;
 
 static const u8 FIRST[64] __attribute__((aligned(64))) = {[0 ... 31] = 0xff}; // FIRST + 32 - n keeps the first n of 32 bytes
 static const u8 FIRST128[256] __attribute__((aligned(64))) = {[0 ... 127] = 0xff};
@@ -624,7 +624,7 @@ int main(int argc, char **argv) {
   huge_pages = st.st_blksize >= HUGE; // what a tmpfs with huge pages says
   cpu_set_t cpus; // the processors this process may use: evaluate.sh runs under numactl --physcpubind=0-7
   int threads = sched_getaffinity(0, sizeof cpus, &cpus) ? sysconf(_SC_NPROCESSORS_ONLN) : CPU_COUNT(&cpus);
-  Table *tables = memset(aligned_alloc(128, threads * sizeof(Table)), 0, threads * sizeof(Table));
+  Table *tables = calloc(threads, sizeof(Table));
   pthread_t *ids = malloc(threads * sizeof(pthread_t));
   for (int i = 1; i < threads; i++) if (pthread_create(&ids[i], 0, work, &tables[i])) fail("thread");
   work(&tables[0]);

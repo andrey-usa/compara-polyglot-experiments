@@ -23,7 +23,6 @@ one() { # `set -e` has no effect inside a && or || list, so the status is read a
 
 ROOT=$PWD
 rows_c() { "$CLANG" -O3 -march=native -fno-pie -no-pie "$ROOT/c/rows.c" -o "$BIN/rows-c" -lpthread; }
-rows_c_a() { "$CLANG" -O3 -march=native -fno-pie -no-pie "$ROOT/bench/rows_a.c" -o "$BIN/rows-c-a" -lpthread; }
 rows_c_before() { "$CLANG" -O3 -march=native -fno-pie -no-pie "$ROOT/bench/rows_before.c" -o "$BIN/rows-c-before" -lpthread; }
 # the same source, with a profile of its own from 2 M rows
 rows_c_pgo() {
@@ -150,7 +149,7 @@ tah_blood_native() {
 ( get TaH00R/1brc-blood 01d94efd2cecad802a9ca444dcbf0107c07fb9f7 tah ) || echo "FAILED to fetch tah"
 
 "$CLANG" --version | head -1; rustc --version
-( one rows-c rows_c; one rows-c-before rows_c_before; one rows-c-a rows_c_a; one rows-c-pgo rows_c_pgo; one rows-cpp rows_cpp; one rows-cpp-gcc rows_cpp_gcc; one rows-rust rows_rust; one rows-rust-safe rows_rust_safe rows-rust-safe native; one rows-rust-safe-v3 rows_rust_safe rows-rust-safe-v3 x86-64-v3
+( one rows-c rows_c; one rows-c-before rows_c_before; one rows-c-pgo rows_c_pgo; one rows-cpp rows_cpp; one rows-cpp-gcc rows_cpp_gcc; one rows-rust rows_rust; one rows-rust-safe rows_rust_safe rows-rust-safe native; one rows-rust-safe-v3 rows_rust_safe rows-rust-safe-v3 x86-64-v3
   one rows-rust-safe-unchecked rows_rust_safe rows-rust-safe-unchecked native 's/^const CHECK: bool = true/const CHECK: bool = false/'
   one rows-rust-safe-off16 rows_rust_safe rows-rust-safe-off16 native 's/align_offset(PAGE);/align_offset(PAGE) + 16;/;s/vec!.0u8; PAGE + SPAN/vec![0u8; 2 * PAGE + SPAN/'
   one austindonisan austindonisan; one tah-c tah_c; one tah-c-native tah_c_native; one tah-rust tah_rust; one tah-rust-native tah_rust_native ) &

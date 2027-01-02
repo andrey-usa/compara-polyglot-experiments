@@ -3,7 +3,6 @@ import json, os, sys
 B, T = os.path.abspath(sys.argv[1]), sys.argv[2]
 C = [
     ("rows-c-before", "c", ["{b}", "{data}"]),
-    ("rows-c-a", "c", ["{b}", "{data}"]),
     ("rows-c-pgo", "c", ["{b}", "{data}"]),
     ("rows-cpp", "c", ["{b}", "{data}"]),
     ("rows-cpp-gcc", "c", ["{b}", "{data}"]),

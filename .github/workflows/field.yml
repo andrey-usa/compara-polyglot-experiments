@@ -27,7 +27,7 @@ jobs:
         shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
     env:
       ROUNDS: 15
-      ONLY: rows-c rows-c-a rows-c-before rows-cpp austindonisan
+      ONLY: rows-c rows-c-before rows-cpp austindonisan
       WANT: EPYC 7763
     steps:
       - uses: actions/checkout@v7
