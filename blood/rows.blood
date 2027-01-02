@@ -864,12 +864,15 @@ priv fn flush(t: Table) needs { std.Unsafe } {
     }
 }
 
+/// A thread that has finished, and its number of names.
+@derive(Copy)
+priv struct Done { id: u64, n: u32 }
 @derive(Copy)
 priv struct Input { fd: i32, size: u64, huge_pages: bool }
 
 /// Takes units of the file until none is left.
 @overflow(wrap)
-priv fn work(id: u64, input: Input, next_unit: std.sync.Atomic<u64>) -> Table needs { std.Unsafe, Sys } {
+priv fn work(id: u64, input: Input, next_unit: std.sync.Atomic<u64>) -> Done needs { std.Unsafe, Sys } {
     let t: Table = Table { id, n: 0, nlong: 0, bits: SMALL, factor: MUL, moved: false, wide: false, clashes: 0, patience: PATIENCE, wait: CALM, waits: CALM, p: [0u32; 8], end: [0u32; 8], slots: Places { of: [0u32; 8] } }
     let base: u64 = region_of(id)
     reserve(base, TOTALS)
@@ -904,7 +907,7 @@ priv fn work(id: u64, input: Input, next_unit: std.sync.Atomic<u64>) -> Table ne
         }
     }
     flush(t)
-    t
+    Done { id, n: t.n }
 }
 /// Rows of the file that start in from..to, mapped in place of the last ones. Not the whole file at once: the pages would pile up, and GitHub's
 /// machines slow a process with a large address space down.
@@ -941,13 +944,13 @@ priv fn copy(mut t: Table, input: Input, start: u64, last: u64) needs { std.Unsa
     }
 }
 /// Threads 0..=id, each in its own task.
-priv fn work_all(id: u64, input: Input, next_unit: std.sync.Atomic<u64>, mut tables: Vec<Table>) needs { std.Unsafe, Sys, std.tasks.Tasks } {
+priv fn work_all(id: u64, input: Input, next_unit: std.sync.Atomic<u64>, mut tables: Vec<Done>) needs { std.Unsafe, Sys, std.tasks.Tasks } {
     if id == 0 {
         tables.push(work(0, input, next_unit))
         return
     }
     scope {
-        let other: std.tasks.Task<Table, std.tasks.NoError> = fork { work(id, input, next_unit) }
+        let other: std.tasks.Task<Done, std.tasks.NoError> = fork { work(id, input, next_unit) }
         work_all(id - 1, input, next_unit, mut tables)
         tables.push(std.tasks.Task.join_ok(move other))
     }
@@ -978,7 +981,7 @@ priv fn put_tenths(mut out: std.bytes.Bytes, v: i64) {
 }
 /// The names of the threads joined, through a table of their hashes, and then sorted: each name only once.
 @overflow(wrap)
-priv fn result(tables: Vec<Table>) -> std.bytes.Bytes needs { std.Unsafe, Sys } {
+priv fn result(tables: Vec<Done>) -> std.bytes.Bytes needs { std.Unsafe, Sys } {
     let most: u64 = 1024
     for t in tables { most += t.n.to_u64() }
     let places: u64 = 1024 // in each the number of a row, plus one
@@ -1054,7 +1057,7 @@ pub fn main() -> u8 {
         // as many threads as processors this process may use: evaluate.sh runs under numactl --physcpubind=0-7
         let threads: u64 = std.num.clamp(std.tasks.Tasks.width(), 1, MAX_THREADS)
         let next_unit: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
-        let tables: Vec<Table> = []
+        let tables: Vec<Done> = []
         work_all(threads - 1, input, next_unit, mut tables)
         let out: std.bytes.Bytes = result(tables)
         std.sys.Stdio.write_out(out) catch { _ => return 1 }
