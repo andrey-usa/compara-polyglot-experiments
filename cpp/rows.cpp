@@ -53,20 +53,22 @@ constexpr u32 MAX_NAMES = 40000;
 constexpr u32 PATIENCE = 500;      // so many rows may not be where their hash says before the table is arranged anew
 constexpr u64 UNIT = 8 << 20;      // what a thread takes from the file at a time,
 constexpr u64 WINDOW = 1 << 20;    // and what it copies of that at a time
-constexpr u64 FLUSH = 128 << 20;   // after so many bytes the sums are moved to the totals
+constexpr u64 FLUSH = 2 * UNIT;    // after so many bytes the sums are moved to the totals: at most 2.8 million rows, half of them in each sum
 constexpr u64 HUGE = 2 << 20, PAGE = 4096;
 constexpr int AHEAD = 384;         // how far to prefetch in a mapped file
 constexpr i64 PIECE = 70000;       // what a lane gets at a time
-constexpr int SUM_BITS = 36;
+constexpr i32 CALM = 256;          // after so many rounds without a surprise the quick loop is tried,
+constexpr i32 QUICK = 1024;        // and it runs so many before its places in the file are kept
+constexpr int ROW = 33;            // the most that a round takes of a lane, except for longer rows, which it counts
 constexpr i32 BIAS = 1000;         // keeps the sums above zero
 constexpr u32 FIRST_FACTOR = 0x9E3779B1;
 constexpr u64 K = 0x9E3779B97F4A7C15;
 constexpr int LANES = 8;
 
 struct Acc {
-  u64 sum = 0; // count << 36 | sum of (t + 1000)
-  i32 min = std::numeric_limits<i32>::max(), neg = min; // lowest of t + 1000 and of -(t + 1000)
-  void add(i32 v) { sum += static_cast<u64>(v) | 1ull << SUM_BITS, min = std::min(min, v), neg = std::min(neg, -v); }
+  u64 sum = 0; // of (t + 1000) << 32 | (1000 - t), which gives the sum of t and the count: see flush
+  i32 min = std::numeric_limits<i32>::max(), neg = min; // lowest of t + 1000 and of 1000 - t
+  void add(i32 t) { sum += static_cast<u64>(BIAS + t) << 32 | static_cast<u32>(BIAS - t), min = std::min(min, BIAS + t), neg = std::min(neg, BIAS - t); }
 };
 struct alignas(64) Slot {
   u8 key[32]; // a name of up to 27 bytes, or the stand-in of a longer one
@@ -141,9 +143,13 @@ INLINE V fold(V a, V c, V b, V d) {
   V x = _mm256_inserti128_si256(a, _mm256_castsi256_si128(b), 1), y = _mm256_inserti128_si256(c, _mm256_castsi256_si128(d), 1);
   return _mm256_xor_si256(_mm256_unpacklo_epi64(x, y), _mm256_unpackhi_epi64(x, y));
 }
-INLINE V quads(Cursor a, Cursor c, Cursor b, Cursor d) {
-  auto pair = [](Cursor lo, Cursor hi) { return _mm_loadh_pd(_mm_load_sd(reinterpret_cast<const double *>(lo)), reinterpret_cast<const double *>(hi)); };
-  return _mm256_castpd_si256(_mm256_insertf128_pd(_mm256_castpd128_pd256(pair(a, c)), pair(b, d), 1));
+// The eight bytes before the '\n' of four rows, given the starts of the next rows: a c b d.
+INLINE V ends_of(Cursor a, Cursor b, Cursor c, Cursor d) {
+  auto two = [](Cursor a, Cursor b) __attribute__((always_inline)) {
+    auto before = [](Cursor q) __attribute__((always_inline)) { return _mm_loadu_si128(reinterpret_cast<const X *>(q - 17)); };
+    return _mm256_inserti128_si256(_mm256_castsi128_si256(before(a)), before(b), 1);
+  };
+  return _mm256_unpackhi_epi64(two(a, b), two(c, d));
 }
 template <int I> INLINE V dwords(V a, V b) { return _mm256_castps_si256(_mm256_shuffle_ps(_mm256_castsi256_ps(a), _mm256_castsi256_ps(b), I)); }
 constexpr int at(int lane) { return (lane & 1) * 4 + (lane >> 1); } // where a lane stands in the vectors: 0 2 4 6 1 3 5 7
@@ -174,6 +180,8 @@ class Table {
   u8 *base;
   Long *longs;
   u32 nlong = 0, bits = SMALL, factor = FIRST_FACTOR, clashes = 0, patience = PATIENCE;
+  i32 wait = CALM, waits = CALM; // rounds to go without a surprise before the quick loop is tried again
+  bool wide = false;             // a name of 27 bytes is known, for which it can't be used
   bool moved = false;
   alignas(64) std::array<u32, GROUPS> move; // what is added to the slots of each group of names (by exclusive or), if `moved`
   std::vector<u32> used;
@@ -195,6 +203,7 @@ class Table {
         if (used.size() == MAX_NAMES) fail("too many names");
         memcpy(s.key, &k, 32);
         s.acc[0] = s.acc[1] = {};
+        if (!s.key[31] && s.key[26]) wide = true;
         used.push_back(h), totals.emplace_back();
         return h;
       }
@@ -316,7 +325,7 @@ class Table {
     i32 v = (q[-3] - '0') * 10 + q[-1] - '0';
     bool negative = q[-4] == '-';
     if (!negative && q[-4] != ';') v += (q[-4] - '0') * 100, negative = q[-5] == '-';
-    s.acc[0].add(BIAS + (negative ? -v : v));
+    s.acc[0].add(negative ? -v : v);
     return q + 1;
   }
   static Cursor row_before(Cursor q) { // the start of the row that ends before q
@@ -336,8 +345,11 @@ class Table {
     }
   }
 
-  // Rounds of eight rows, one per lane; every lane has at least 32 * rounds bytes left.
-  template <bool FETCH, bool MOVED> APART void rounds_of_eight(i32 rounds) {
+  // Rounds of eight rows, one per lane; every lane has at least ROW * rounds bytes left. Returns how many were done.
+  // IS_QUICK: without a branch for long rows. With a name of up to 26 bytes the end of the row is among the first 33, so if it isn't among the 32 it is
+  // the next. A longer name leads anywhere, but is in no slot while `wide` isn't set; on a name that isn't in its slot the quick loop ends.
+  template <bool FETCH, bool MOVED, bool IS_QUICK> APART i32 rounds_of_eight(const i32 todo) {
+    i32 rounds = todo;
     u8 *const base = this->base;
     const u32 *const move = this->move.data();
     alignas(32) u32 off[LANES], groups[LANES];
@@ -354,7 +366,7 @@ class Table {
       if (FETCH) _mm_prefetch(reinterpret_cast<const char *>(q[i] + AHEAD), _MM_HINT_T0);
       V r = load(q[i]);
       u32 m = ends(r), m2 = m & (m - 1);
-      if (!m2) [[unlikely]] {
+      if (!IS_QUICK && !m2) [[unlikely]] {
         Key l = long_row(q[i], r);
         k[i] = l.key;
         rounds -= l.last >> 5;
@@ -362,6 +374,7 @@ class Table {
         hold(q[i]);
       } else {
         k[i] = keep(r, table, _tzcnt_u32(m));
+        if (IS_QUICK) hold(k[i]); // else it is put off, past the way out
         q[i] += static_cast<u64>(_tzcnt_u32(m2)) + 1;
         hold(q[i]);
       }
@@ -380,12 +393,15 @@ class Table {
       _mm_store_si128(b, _mm256_extracti128_si256(sum, 1));
     };
     auto add = [&]() __attribute__((always_inline)) {
-      const V one = _mm256_set1_epi32(1 << (SUM_BITS - 32)), neg = _mm256_sub_epi32(_mm256_setzero_si256(), x);
-      V s1 = _mm256_unpacklo_epi32(x, one), s2 = _mm256_unpackhi_epi32(x, one), m1 = _mm256_unpacklo_epi32(x, neg), m2 = _mm256_unpackhi_epi32(x, neg);
-      add2(_mm256_unpacklo_epi64(s1, m1), 0);
-      add2(_mm256_unpackhi_epi64(s1, m1), 2);
-      add2(_mm256_unpacklo_epi64(s2, m2), 4);
-      add2(_mm256_unpackhi_epi64(s2, m2), 6);
+      V neg = _mm256_sub_epi32(_mm256_set1_epi32(BIAS), x);
+      x = _mm256_add_epi32(x, _mm256_set1_epi32(BIAS));
+      V low = _mm256_unpacklo_epi32(x, neg);
+      hold(low); // else the compiler runs out of registers
+      add2(_mm256_shuffle_epi32(low, 0x41), 0);
+      add2(_mm256_shuffle_epi32(low, 0xeb), 2);
+      V high = _mm256_unpackhi_epi32(x, neg);
+      add2(_mm256_shuffle_epi32(high, 0x41), 4);
+      add2(_mm256_shuffle_epi32(high, 0xeb), 6);
     };
 
     each<LANES>(split);
@@ -409,15 +425,14 @@ class Table {
 
       // The temperatures, from the eight bytes before the end of the row: lo = .. .. .. c0, hi = c1 c2 '.' c4.
       // c1 is a digit, or '-' (then c0 is ';'), or ';' (then c0 belongs to the name).
-      a = quads(q[0] - 9, q[2] - 9, q[1] - 9, q[3] - 9), b = quads(q[4] - 9, q[6] - 9, q[5] - 9, q[7] - 9);
+      a = ends_of(q[0], q[1], q[2], q[3]), b = ends_of(q[4], q[5], q[6], q[7]);
       V lo = dwords<0x88>(a, b), hi = dwords<0xdd>(a, b);
       // the sign: c0 as it is, or ';' turned into '-', or a byte that no name ends with
       V s = _mm256_broadcastsi128_si256(_mm_setr_epi8(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, -1, 0, '-' ^ ';', 0, 0));
       s = _mm256_cmpeq_epi32(_mm256_xor_si256(_mm256_shuffle_epi8(s, hi), _mm256_srli_epi32(lo, 24)), _mm256_set1_epi32('-'));
       V v = _mm256_broadcastsi128_si256(_mm_setr_epi8(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 0, 0, 0, 0, 0, 0));
       v = _mm256_maddubs_epi16(_mm256_shuffle_epi8(v, hi), _mm256_set1_epi32(0x01000a64));
-      v = _mm256_madd_epi16(v, either(s, _mm256_set1_epi16(1)));
-      x = _mm256_add_epi32(v, _mm256_set1_epi32(BIAS));
+      x = _mm256_madd_epi16(v, either(s, _mm256_set1_epi16(1)));
 
       d = differs(std::integral_constant<int, 0>{});
       if (--rounds <= 0) break;
@@ -425,13 +440,43 @@ class Table {
         split(i);
         if constexpr (i + 1 < LANES) compare(std::integral_constant<int, i + 1>{});
       });
-      if (!none(d)) [[unlikely]] lookup(cursors(), 2, off);
+      if (!none(d)) [[unlikely]] {
+        if (IS_QUICK) return todo - 1 - rounds;
+        lookup(cursors(), 2, off);
+      }
       add();
     }
     each<LANES - 1>([&](auto i) __attribute__((always_inline)) { compare(std::integral_constant<int, i + 1>{}); });
-    if (!none(d)) lookup(cursors(), 1, off);
+    if (!none(d)) {
+      if (IS_QUICK) return todo - 1;
+      lookup(cursors(), 1, off);
+    }
     add();
     each<LANES>([&](auto i) __attribute__((always_inline)) { p[i] = q[i]; });
+    return todo;
+  }
+  static Cursor skip(Cursor q, i32 n) { // the start of the row that is n rows after the one at q
+    for (; n; q += 32) {
+      u32 m = _mm256_movemask_epi8(_mm256_cmpeq_epi8(load(q), _mm256_set1_epi8('\n')));
+      const i32 here = std::popcount(m);
+      if (here < n) { n -= here; continue; }
+      while (--n) m &= m - 1;
+      return q + _tzcnt_u32(m) + 1;
+    }
+    return q;
+  }
+  // As many rounds as the lanes have bytes for, in the loop that suits.
+  template <bool FETCH> void round_up(i64 least) {
+    const bool quick = wait <= 0 && !wide;
+    const i32 rounds = quick ? std::min<i64>(least / ROW, QUICK) : least / ROW;
+    const u32 before = clashes;
+    const i32 done = quick ? moved ? rounds_of_eight<FETCH, true, true>(rounds) : rounds_of_eight<FETCH, false, true>(rounds)
+                           : moved ? rounds_of_eight<FETCH, true, false>(rounds) : rounds_of_eight<FETCH, false, false>(rounds);
+    if (done < rounds) { // only the quick loop: the rows after those are for the other
+      for (Cursor &q : p) q = skip(q, done);
+      if (waits < 1 << 29) waits *= 2;
+      wait = waits;
+    } else if (!quick) wait = clashes == before ? wait - rounds : waits;
   }
 
 public:
@@ -453,7 +498,7 @@ public:
     std::fill(p, p + LANES, to), std::fill(end, end + LANES, to);
     for (;;) {
       for (int i = 0; i < LANES; i++)
-        while (left(i) < 32) { // no round takes more of a lane than that, except for long rows, which it counts
+        while (left(i) < ROW) {
           finish(i);
           if (next < to) {
             p[i] = row_after(next, to);
@@ -473,18 +518,19 @@ public:
         }
       i64 least = left(0);
       for (int i = 1; i < LANES; i++) least = std::min<i64>(least, left(i));
-      if (moved) rounds_of_eight<FETCH, true>(least / 32);
-      else rounds_of_eight<FETCH, false>(least / 32);
+      round_up<FETCH>(least);
       if (clashes > patience) arrange(), clashes = 0, patience *= 2;
     }
   }
-  // Moves the sums to the totals, before a sum can run over.
+  // Moves the sums to the totals, before one can run over. With n rows and x the sum of their t + 1000, a sum is x * 2^32 + 2000 * n - x:
+  // divided by 2^32 - 1 that gives x, and 2000 * n as the rest, as long as both are smaller, for 2.1 million rows.
   void flush() {
+    constexpr u64 D = std::numeric_limits<u32>::max();
     for (u32 i = 0; i < used.size(); i++)
       for (Acc &a : slot(used[i]).acc) {
-        i64 n = a.sum >> SUM_BITS;
-        if (!n) continue;
-        totals[i] += Total{static_cast<u64>(n), static_cast<i64>(a.sum & ((1ull << SUM_BITS) - 1)) - n * BIAS, a.min - BIAS, -a.neg - BIAS};
+        if (!a.sum) continue;
+        i64 x = a.sum / D, n = a.sum % D / (2 * BIAS);
+        totals[i] += Total{static_cast<u64>(n), x - n * BIAS, a.min - BIAS, BIAS - a.neg};
         a.sum = 0;
       }
   }

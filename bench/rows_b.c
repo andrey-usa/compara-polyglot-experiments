@@ -165,7 +165,7 @@ APART u32 find(Table *t, V k) {
     if (t->n == MAX_NAMES) fail("too many names");
     _mm256_store_si256((V *)s->key, k);
     s->acc[0] = s->acc[1] = (Acc){0, INT32_MAX, INT32_MAX};
-    t->wide |= k[3] >> 56 == 0 && (k[3] >> 16 & 255);
+    t->wide |= !s->key[31] && s->key[26];
     t->used[t->n] = h;
     t->totals[t->n++] = (Total){0, 0, 9999, -9999};
     return h;
@@ -349,6 +349,7 @@ INLINE i32 rounds_of_eight(Table *t, const i32 todo, const int fetch, const int 
       HOLD(p##i);                             \
     } else {                                  \
       k##i = keep(r, table, _tzcnt_u32(m));   \
+      if (quick) HOLD_VECTOR(k##i); /* else it is put off, past the way out */ \
       p##i += (u64)_tzcnt_u32(m2) + 1;        \
       HOLD(p##i);                             \
     }                                         \
