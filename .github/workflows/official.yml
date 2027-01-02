@@ -2,18 +2,22 @@ name: official
 # The challenge's own evaluation script on a RAM disk, on what a hosted runner allows: four
 # vCPUs instead of eight cores, and files that fit its memory. The full version needs a server
 # with 128 GB; see official/run.sh.
-on: workflow_dispatch
+on:
+  workflow_dispatch:
+  push:
+    branches: [experiment-20]
+    paths: [official/**, .github/workflows/official.yml]
 
 permissions:
   contents: read
 jobs:
   official:
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+        shard: [1, 2]
     env:
       WANT: EPYC 7763
     steps:
@@ -27,7 +31,7 @@ jobs:
           if [ ${{ matrix.shard }} -le 4 ] || [[ "$cpu" == *"$WANT"* ]]; then echo "go=1" >> "$GITHUB_OUTPUT"; fi
       - name: Evaluation
         if: steps.hw.outputs.go
-        run: sudo env PATH="$PATH" HOME=/root CARGO_HOME="$HOME/.cargo" RUSTUP_HOME="$HOME/.rustup" ROWS=300000000 ROWS10K=100000000 CPUS=0-3 KEEP_SMT=1 official/run.sh
+        run: sudo env PATH="$PATH" HOME=/root CARGO_HOME="$HOME/.cargo" RUSTUP_HOME="$HOME/.rustup" ROWS=100000000 ROWS10K=50000000 CPUS=0-3 KEEP_SMT=1 official/run.sh
       - uses: actions/upload-artifact@v7
         if: always() && steps.hw.outputs.go
         with:

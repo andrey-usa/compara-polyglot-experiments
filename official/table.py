@@ -13,8 +13,8 @@ for f in glob.glob(out + "/*/*.out"):
     name = re.sub(r"-20\d{12}\.out$", "", os.path.basename(f))
     t.setdefault(name, {})[kind, order] = sum(times[1:-1]) / (len(times) - 2)
 cols = [("1b", "first"), ("1b", "second"), ("10k", "first"), ("10k", "second")]
-lang = {"rows_c": "C", "austindonisan": "C", "blood": "Blood", "rows_blood": "Blood", "rows_zig": "Zig", "rows_odin": "Odin"}
-java = {"thomaswue": "official 1b 1.535", "artsiomkorzun": "official 1b 1.587, 10k 2.957"}
+lang = {"rows_c": "C", "rows_cpp": "C++", "austindonisan": "C", "rows_blood": "Blood", "rows_blood_safe": "Blood", "rows_zig": "Zig", "rows_odin": "Odin", "rows_java": "Java", "rows_java_c": "Java+C"}
+java = {"thomaswue": "official 1b 1.535", "artsiomkorzun": "official 1b 1.587, 10k 2.957", "jerrinot": "official 1b 1.608"}
 def show(names, note):
     print(f"{'program':16}{'':7}" + "".join(f"{k + ' ' + o:>13}" for k, o in cols))
     for n, r in sorted(((n, t[n]) for n in names), key=lambda x: min(x[1].get(cols[0], 99), x[1].get(cols[1], 99))):
@@ -22,6 +22,6 @@ def show(names, note):
 show([n for n in t if n not in java], lambda n: (lang.get(n, "Rust"), ""))
 print("\nThe machine, against the times of the official one:")
 show([n for n in t if n in java], lambda n: ("Java", java[n]))
-must = ["thomaswue", "rows_c", "rows_rust", "rows_zig", "rows_odin", "rows_blood"]
+must = ["thomaswue"] + [n for n in lang if n != "austindonisan"] + ["rows_rust", "rows_rust_safe"]
 if lost := [f"{n} {k} {o}" for n in must for k, o in cols if (k, o) not in t.get(n, {})]:
     sys.exit("REJECTED, though they have to pass: " + ", ".join(lost))

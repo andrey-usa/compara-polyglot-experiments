@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# The official evaluation of the One Billion Row Challenge for the best programs in Rust, C and
-# Blood, and for ours in those and in Zig and Odin. The two best Java entries only check the machine: no
+# The official evaluation of the One Billion Row Challenge for the programs here, the best of the contest
+# and the best public one in C. The three best Java entries also check the machine: no
 # other language has official times. Everything the challenge fixes is taken from its own
 # repository: data generators, expected output, test.sh, evaluate.sh and evaluate_10K.sh.
 #
 # usage, as root:   ROWS=1000000000 CPUS=0-7 official/run.sh
 # The judged runs were made on a Hetzner AX161 (EPYC 7502P, 128 GB, SMT and turbo off), with
-# everything on a RAM disk. There the winner took 1.535 s and the second 1.587 s;
+# everything on a RAM disk. There the winner took 1.535 s, the second 1.587 s and the third 1.608 s;
 # a machine that gives those times again is a fair stand-in.
 set -euo pipefail
 # Without a UTF-8 locale the baseline writes "?" for every letter outside ASCII into the expected
@@ -15,8 +15,8 @@ export LC_ALL=C.UTF-8
 ROWS=${ROWS:-1000000000} ROWS10K=${ROWS10K:-$ROWS} CPUS=${CPUS:-0-7}
 HERE=$(cd "$(dirname "$0")/.." && pwd) RAM=${RAM:-/mnt/1brc} OUT=${OUT:-$HERE/out}
 COMMIT=db064194be375edc02d6dbcd21268ad40f7e2869
-JAVA=(thomaswue artsiomkorzun)
-OTHER=(rows_c rows_rust rows_zig rows_odin rows_blood austindonisan blood beowolx bsayed)
+JAVA=(thomaswue artsiomkorzun jerrinot)
+OTHER=(rows_c rows_cpp rows_rust rows_zig rows_odin rows_blood rows_rust_safe rows_blood_safe rows_java rows_java_c austindonisan)
 mkdir -p "$OUT"
 
 say() { echo; echo "=== $*"; }
@@ -31,13 +31,15 @@ sysctl -qw vm.swappiness=10 || true
   lscpu | grep -E '^(Model name|CPU\(s\)|Thread|Core|Socket|NUMA|L2|L3|CPU max|BogoMIPS|Hypervisor)' || true
   echo "smt: $(cat /sys/devices/system/cpu/smt/active 2>/dev/null) boost: $(cat /sys/devices/system/cpu/cpufreq/boost 2>/dev/null) governor: $(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2>/dev/null)"
   echo "thp: $(cat /sys/kernel/mm/transparent_hugepage/enabled) shmem: $(cat /sys/kernel/mm/transparent_hugepage/shmem_enabled)"
+  dmidecode -t memory 2>/dev/null | grep -E '^\s(Size|Speed|Configured Memory Speed):' | sort | uniq -c
   uname -r; . /etc/os-release; echo "$PRETTY_NAME"; free -m | sed -n 2p
 } 2>/dev/null | tee "$OUT/machine.txt"
 
 say "Tools"
 if command -v apt-get > /dev/null; then
   export DEBIAN_FRONTEND=noninteractive
-  apt-get -qq update; apt-get -qq install -y ca-certificates procps git curl unzip zip jq bc numactl hyperfine clang gcc zlib1g-dev python3 xz-utils > /dev/null
+  apt-get -qq update; apt-get -qq install -y ca-certificates procps git curl unzip zip jq bc numactl hyperfine clang gcc g++ zlib1g-dev python3 xz-utils sudo dmidecode > /dev/null
+  apt-get -qq install -y --no-install-recommends clang-20 > /dev/null || echo "no clang-20"
 else
   dnf -q install -y git curl unzip zip jq bc numactl hyperfine clang gcc zlib-devel python3 diffutils xz > /dev/null
 fi
@@ -65,18 +67,20 @@ taskset -c "$CPUS" true || { echo "CPUS=$CPUS are not all there: $(cat /sys/devi
 
 say "Programs"
 threads=$(taskset -c "$CPUS" nproc)
-cd "$HERE"; ONLY="rows-c rows-rust rows-zig rows-odin rows-blood austindonisan blood-official beowolx bsayed" bash bench/build.sh "$RAM/src" "$RAM/bin" 2>&1 | tee "$OUT/build.txt"; cd "$RAM/1brc"
+cd "$HERE"; ONLY="rows-c rows-cpp rows-rust rows-zig rows-odin rows-blood rows-rust-safe rows-blood-safe rows-java rows-java-c austindonisan" bash bench/build.sh "$RAM/src" "$RAM/bin" 2>&1 | tee "$OUT/build.txt"; cd "$RAM/1brc"
 # with the licence header that the project's build asks of every script
 launch() { { sed -n 1,16p test.sh; echo; echo "$2"; } > "calculate_average_$1.sh"; chmod +x "calculate_average_$1.sh"; grep -q "^$1;" github_users.txt || echo "$1;$1" >> github_users.txt; }
 launch rows_c "exec $RAM/bin/rows-c measurements.txt"
+launch rows_cpp "exec $RAM/bin/rows-cpp measurements.txt"
 launch rows_rust "exec $RAM/bin/rows-rust measurements.txt"
 launch rows_zig "exec $RAM/bin/rows-zig measurements.txt"
 launch rows_odin "exec $RAM/bin/rows-odin measurements.txt"
-launch rows_blood "export BLOOD_THREADS=$threads; exec $RAM/bin/rows-blood measurements.txt"
+launch rows_blood "exec $RAM/bin/rows-blood measurements.txt"
+launch rows_rust_safe "exec $RAM/bin/rows-rust-safe measurements.txt"
+launch rows_blood_safe "exec $RAM/bin/rows-blood-safe measurements.txt"
+launch rows_java "exec $RAM/bin/rows-java measurements.txt"
+launch rows_java_c "exec $RAM/bin/rows-java-c measurements.txt"
 launch austindonisan "exec $RAM/bin/austindonisan measurements.txt $threads"
-launch blood "export BLOOD_THREADS=$threads; exec $RAM/bin/blood-official measurements.txt"
-launch beowolx "exec $RAM/bin/beowolx measurements.txt"
-launch bsayed "exec $RAM/bin/bsayed"
 # Only what a smaller machine or file forces is changed in the official scripts.
 sed -i "s/--physcpubind=0-7 hyperfine/--physcpubind=$CPUS hyperfine/" evaluate.sh evaluate_10K.sh
 git diff --stat -- evaluate.sh evaluate_10K.sh test.sh tocsv.sh | tee -a "$OUT/machine.txt"
@@ -85,7 +89,6 @@ say "Data: $ROWS rows, $ROWS10K with 10,000 stations"
 set +u; . "$HOME/.sdkman/bin/sdkman-init.sh"; sdk use java 21.0.1-open; set -u
 java -version 2>&1 | grep -q '"21.0.1"' || { echo "not the evaluation's Java: $(command -v java)"; exit 1; }
 ./mvnw --quiet clean verify -DskipTests
-mkdir -p data; ln -sfn ../measurements.txt data/measurements.txt   # where bsayed looks
 make() { # generator rows file
   [ -f "$3.out" ] && return
   "./$1" "$2" | tail -1; mv "$4" "$3.txt"
