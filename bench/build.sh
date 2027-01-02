@@ -172,6 +172,9 @@ java_all &
 ( one rows-zig zig rows-zig ReleaseFast; one rows-zig-checked zig rows-zig-checked ReleaseSafe; one rows-zig-before before rows-zig-before zig rows-zig ReleaseFast; one tah-zig tah_zig; one tah-zig-native tah_zig_native ) &
 ( one rows-odin odin; one rows-odin-checked rows_odin rows-odin-checked; one rows-odin-before before rows-odin-before rows_odin rows-odin -no-bounds-check -disable-assert; clang20 > "$LOG/clang20.log" 2>&1 || echo "no clang-20"; one rows-blood rows_blood
   one rows-blood-safe-before before rows-blood-safe-before rows_blood_safe rows-blood-safe-old native
+  one rows-blood-safe-noq rows_blood_safe rows-blood-safe-noq native 's/if t.wait <= 0 \&\& !t.wide/if false \&\& !t.wide/'
+  one rows-blood-safe-marks rows_blood_safe rows-blood-safe-marks native 's/nearly_marks(r)$/marks(r)/'
+  one rows-blood-safe-s17 rows_blood_safe rows-blood-safe-s17 native 's/^priv const SMALL: u32 = 15/priv const SMALL: u32 = 17/'
   one rows-blood-safe rows_blood_safe rows-blood-safe native; one rows-blood-safe-v3 rows_blood_safe rows-blood-safe-v3 x86-64-v3
   one rows-blood-safe-unchecked rows_blood_safe rows-blood-safe-unchecked native 's/^priv const CHECK: bool = true/priv const CHECK: bool = false/'
   # one way to the file only, and copied to an address 16 bytes into a page

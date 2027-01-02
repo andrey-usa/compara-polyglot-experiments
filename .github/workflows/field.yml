@@ -26,8 +26,8 @@ jobs:
       matrix:
         shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
     env:
-      ROUNDS: 15
-      ONLY: rows-c rows-blood rows-blood-before rows-blood-safe rows-blood-safe-before austindonisan
+      ROUNDS: 9
+      ONLY: rows-c rows-blood-safe rows-blood-safe-before rows-blood-safe-noq rows-blood-safe-marks rows-blood-safe-s17 rows-blood-safe-v3 austindonisan
       WANT: EPYC 7763
     steps:
       - uses: actions/checkout@v7
@@ -79,7 +79,7 @@ jobs:
       - name: The challenge's samples
         if: steps.hw.outputs.go
         run: |
-          for p in rows-c rows-blood rows-blood-safe; do
+          for p in rows-c rows-blood-safe; do
             ok=0; n=0
             for f in gen/src/test/resources/samples/*.txt; do
               n=$((n + 1)); if bin/$p "$f" | cmp -s - "${f%.txt}.out"; then ok=$((ok + 1)); else echo "$p: $f differs"; fi
