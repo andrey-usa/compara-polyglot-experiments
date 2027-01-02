@@ -523,10 +523,7 @@ priv fn split_quickly(data: [u8], tab: [u8], p: u64, rounds: i32) -> Step {
 @inline(always)
 priv fn slot(offset: u32) -> u64 { (offset & IN_SLOTS).to_u64() }
 @inline(always)
-priv fn slot_of(t: Names, i: u64) -> u64 { slot(t.slots.of[at(i)]) }
-/// The same, read from memory in any case.
-@inline(always) @overflow(wrap)
-priv fn slot_read(t: Names, i: u64) -> u64 { slot(t.slots.of[at(i)].black_box()) }
+priv fn slot_of(t: Names, i: u64) -> u64 { slot(t.slots.of[at(i)].black_box()) }
 /// The name of lane i against that of its slot.
 @inline(always)
 priv fn differs(tab: [u8], t: Names, k: simd<u8, 32>, i: u64) -> simd<u8, 32> { k ^ load(tab, slot_of(t, i)) }
@@ -602,7 +599,8 @@ priv fn numbers(lo: simd<u32, 8>, hi: simd<u32, 8>) -> Numbers {
 /// Another offset for the slot of a lane: what the group of its name says.
 @inline(always)
 priv fn move_slot(tab: [u8], mut t: Names, i: u64) {
-    t.slots.of[i] = t.slots.of[i] ^ std.bytes.load_u32_le(tab, MOVES + (t.groups.of[i] & (GROUPS - 1)).to_u64() * 4)
+    let m: u32 = std.bytes.load_u32_le(tab, MOVES + (t.groups.of[i].black_box() & (GROUPS - 1)).to_u64() * 4)
+    t.slots.of[i] = (t.slots.of[i].black_box() ^ m).black_box()
 }
 /// Rounds of eight rows, one per lane; every lane has at least ROW * rounds bytes left. The quick loop returns how many are left.
 /// quick: without a branch for long rows. With a name of up to 26 bytes the end of the row is among the first 33, so if it isn't among the 32 it is

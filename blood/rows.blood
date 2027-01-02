@@ -549,9 +549,6 @@ priv fn slot(base: u64, offset: u32) -> u64 { base + SLOTS + offset.to_u64() }
 /// The slot of lane i.
 @inline(always) @overflow(wrap)
 priv fn slot_of(t: Table, base: u64, i: u64) -> u64 { slot(base, t.slots.of[at(i)]) }
-/// The same, read from memory in any case.
-@inline(always) @overflow(wrap)
-priv fn slot_read(t: Table, base: u64, i: u64) -> u64 { slot(base, t.slots.of[at(i)].black_box()) }
 /// The name of lane i against that of its slot.
 @inline(always)
 priv fn differs(t: Table, base: u64, k: simd<u8, 32>, i: u64) -> simd<u8, 32> needs { std.Unsafe } { k ^ load(slot_of(t, base, i)) }
