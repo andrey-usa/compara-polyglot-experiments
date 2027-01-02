@@ -11,6 +11,7 @@
 #include <immintrin.h>
 #include <pthread.h>
 #include <sched.h>
+#include <sched.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -549,14 +550,29 @@ static double mean(const Total *t) {
 }
 
 
-int main(int argc,char**argv){
-  u64 W=argc>2?atoi(argv[2])*1024:1024*1024; int R=(300u<<20)/W;
-  file=open(argv[1],O_RDONLY); Table T={0},*t=&T;
-  u64 slots=sizeof(Slot)<<LARGE, bytes=slots+sizeof(Long)*LONGS; t->base=reserve(bytes,0); madvise(t->base,bytes,MADV_HUGEPAGE); t->longs=(Long*)(t->base+slots);
+
+static u8 *data; static u64 W, rows; static int NT; static volatile int stop, ready; static double passes[64];
+static void *turn(void *a) {
+  int me = (int)(long)a; cpu_set_t c; CPU_ZERO(&c); CPU_SET(NT == 1 ? 1 : me, &c); sched_setaffinity(0, sizeof c, &c);
+  Table T = {0}, *t = &T;
+  u64 slots = sizeof(Slot) << LARGE, bytes = slots + sizeof(Long) * LONGS; t->base = reserve(bytes, 0); madvise(t->base, bytes, MADV_HUGEPAGE); t->longs = (Long *)(t->base + slots);
   t->bits=SMALL,t->factor=MUL,t->patience=500;
-  t->used=malloc(MAX_NAMES*4); t->totals=malloc(MAX_NAMES*sizeof(Total));
-  u8*b=reserve(W+2*HUGE,0); madvise(b,W+2*HUGE,MADV_HUGEPAGE); b+=4096; b[-1]='\n';
-  pread(file,b,W+256,0); u64 rows=0; for(u64 i=0;i<W;i++) rows+=b[i]=='\n';
-  for(int k=0;k<60;k++) scan(t,0,b,b+W);
-  double best=1e9; for(int q=0;q<8;q++){u64 a=__rdtsc(); for(int k=0;k<R/8;k++) scan(t,0,b,b+W); double c=(double)(__rdtsc()-a)/(R/8)/rows*8*FREQ; if(c<best)best=c;}
-  printf("%-10s %6.1f cycles per 8 rows, n %u\n",argv[0],best,t->n); fflush(stdout); _exit(0);}
+  t->used = malloc(MAX_NAMES * 4); t->totals = malloc(MAX_NAMES * sizeof(Total));
+  u8 *b = reserve(W + 2 * HUGE, 0); madvise(b, W + 2 * HUGE, MADV_HUGEPAGE); b += 4096; b[-1] = '\n'; memcpy(b, data, W + 256);
+  for (int k = 0; k < 60; k++) scan(t, 0, b, b + W);
+  __atomic_add_fetch(&ready, 1, 5); while (ready < NT);
+  double best = 1e18;
+  for (int q = 0; q < 12; q++) { // the median of short stretches would do, too; the sum over the threads is what counts
+    u64 s = __rdtsc(); int n = 0; while (__rdtsc() - s < 40000000) { for (int k = 0; k < 8; k++) scan(t, 0, b, b + W); n += 8; }
+    double x = (double)(__rdtsc() - s) / n; if (x < best) best = x;
+  }
+  passes[me] = best;
+  __atomic_sub_fetch(&ready, 1, 5); while (ready > 0 && !stop) scan(t, 0, b, b + W); // keeps the others company
+  stop = 1; return 0;
+}
+int main(int argc, char **argv) {
+  W = 1024 * 1024; NT = atoi(argv[2]); file = open(argv[1], O_RDONLY); data = malloc(W + 256); if (pread(file, data, W + 256, 0) < 0) return 1;
+  for (u64 i = 0; i < W; i++) rows += data[i] == '\n';
+  pthread_t h[64]; for (int i = 0; i < NT; i++) pthread_create(h + i, 0, turn, (void *)(long)i); for (int i = 0; i < NT; i++) pthread_join(h[i], 0);
+  double s = 0; for (int i = 0; i < NT; i++) s += passes[i] / NT; printf("%s %.2f\n", argv[0], s / rows * 8); fflush(stdout); _exit(0);
+}

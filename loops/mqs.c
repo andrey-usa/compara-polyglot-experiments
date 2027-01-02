@@ -11,6 +11,7 @@
 #include <immintrin.h>
 #include <pthread.h>
 #include <sched.h>
+#include <sched.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -142,15 +143,21 @@ static u32 elsewhere(V k) {
   for (int i = 0; i < 32; i += 8) h = (h ^ word(b + i)) * 0x9E3779B97F4A7C15, h ^= h >> 32;
   return h;
 }
+#define F2 0xA24BAED5u
+INLINE u32 mix(u64 w, u32 f) {
+  u32 g = f * F2;
+  return (u32)((i32)(short)w * (short)f) + (u32)((i32)(short)(w >> 16) * (short)(f >> 16)) + (u32)((i32)(short)(w >> 32) * (short)g) + (u32)((i32)(short)(w >> 48) * (short)(g >> 16));
+}
 INLINE u32 folded(V k) {
   X q = _mm256_castsi256_si128(k);
   u64 w = _mm_cvtsi128_si64(q) ^ _mm_extract_epi64(q, 1);
   return (u32)w ^ (u32)(w >> 32) << 5;
 }
+INLINE u32 hashed(V k, u32 f) { X q = _mm256_castsi256_si128(k); return mix(_mm_cvtsi128_si64(q) ^ _mm_extract_epi64(q, 1), f); }
 INLINE u32 group(u32 x) { return (x ^ x >> 15) & (GROUPS - 1); }
 // The offset of the slot of this key; a new key gets one.
 APART u32 find(Table *t, V k) {
-  u32 mask = ((1u << t->bits) - 1) << 6, x = folded(k) * t->factor, h = x >> (26 - t->bits) & mask;
+  u32 mask = ((1u << t->bits) - 1) << 6, x = hashed(k, t->factor), h = x >> 4 & mask;
   if (t->move) h ^= t->move[group(x)];
   for (int tries = 1;; h = tries++ == 8 ? elsewhere(k) & mask : (h + 64) & mask) {
     Slot *s = (Slot *)(t->base + h);
@@ -172,7 +179,7 @@ static u32 best_factor(const V *key, u32 n, u32 bits) {
   for (int tries = 0; tries < 100 && least; tries++, f = f * 0x915F77F5u | 1) {
     u32 clashes = 0;
     memset(taken, 0, 1 << bits);
-    for (u32 i = 0; i < n && clashes < least; i++) clashes += taken[folded(key[i]) * f >> (32 - bits)]++ > 0;
+    for (u32 i = 0; i < n && clashes < least; i++) clashes += taken[(hashed(key[i], f) >> 10 & ((1u << bits) - 1))]++ > 0;
     if (clashes < least) least = clashes, best = f;
   }
   free(taken);
@@ -183,14 +190,14 @@ static u32 *best_moves(const V *key, u32 n, u32 bits, u32 f) {
   static __thread u32 move[GROUPS] __attribute__((aligned(64)));
   u32 *start = calloc(GROUPS + 2, 4), *at = malloc(n * 4), largest = 0;
   u8 *taken = calloc(1 << bits, 1);
-  for (u32 i = 0; i < n; i++) start[group(folded(key[i]) * f) + 2]++;
+  for (u32 i = 0; i < n; i++) start[group(hashed(key[i], f)) + 2]++;
   for (u32 g = 2; g < GROUPS + 2; g++) {
     if (start[g] > largest) largest = start[g];
     start[g] += start[g - 1];
   }
   for (u32 i = 0; i < n; i++) {
-    u32 x = folded(key[i]) * f;
-    at[start[group(x) + 1]++] = x >> (32 - bits);
+    u32 x = hashed(key[i], f);
+    at[start[group(x) + 1]++] = x >> 10 & ((1u << bits) - 1);
   }
   for (u32 size = largest < 32 ? largest : 32; size; size--)
     for (u32 g = 0; g < GROUPS; g++) {
@@ -321,8 +328,9 @@ INLINE void rounds_of_eight(Table *t, i32 rounds, const int fetch, const int mov
   u32 off[8] __attribute__((aligned(32))), groups[8] __attribute__((aligned(32)));
   const u8 *p0 = t->p[0], *p1 = t->p[1], *p2 = t->p[2], *p3 = t->p[3], *p4 = t->p[4], *p5 = t->p[5], *p6 = t->p[6], *p7 = t->p[7];
   const u8 *const table = FIRST + 32; // without PIE its address is a constant and takes no register
+  const V factor2 = _mm256_set1_epi32(t->factor * F2);
   const V factor = _mm256_set1_epi32(t->factor), shift = _mm256_set1_epi32(26 - t->bits), mask = _mm256_set1_epi32(((1u << t->bits) - 1) << 6);
-  V k0, k1, k2, k3, k4, k5, k6, k7, x, d, lo, hi;
+  V k0, k1, k2, k3, k4, k5, k6, k7, x, d;
 
 #define ALL (const u8 *[8]){p0, p1, p2, p3, p4, p5, p6, p7}
 #define OFF(i) (*(volatile u32 *)&off[AT(i)])
@@ -359,25 +367,15 @@ INLINE void rounds_of_eight(Table *t, i32 rounds, const int fetch, const int mov
     _mm_store_si128(a, _mm256_castsi256_si128(new));                                                             \
     _mm_store_si128(b, _mm256_extracti128_si256(new, 1));                                                        \
   }
-#define ADD                                                                              \
-  {                                                                                      \
-    V one = _mm256_set1_epi32(1 << (SUM_BITS - 32)), neg = _mm256_sub_epi32(_mm256_setzero_si256(), x); \
-    V s1 = _mm256_unpacklo_epi32(x, one), s2 = _mm256_unpackhi_epi32(x, one);            \
-    V m1 = _mm256_unpacklo_epi32(x, neg), m2 = _mm256_unpackhi_epi32(x, neg);            \
-    ADD2(_mm256_unpacklo_epi64(s1, m1), 0, 1)                                            \
-    ADD2(_mm256_unpackhi_epi64(s1, m1), 2, 3)                                            \
-    ADD2(_mm256_unpacklo_epi64(s2, m2), 4, 5)                                            \
-    ADD2(_mm256_unpackhi_epi64(s2, m2), 6, 7)                                            \
-  }
-
+#define ADD { HOLD_VECTOR(x); V neg = _mm256_sub_epi32(_mm256_setzero_si256(), x), m1 = _mm256_unpacklo_epi32(x, neg); HOLD_VECTOR(m1); \
+    ADD2(_mm256_shuffle_epi32(m1, 0x40), 0, 1) ADD2(_mm256_shuffle_epi32(m1, 0xea), 2, 3) V m2 = _mm256_unpackhi_epi32(x, neg); ADD2(_mm256_shuffle_epi32(m2, 0x40), 4, 5) ADD2(_mm256_shuffle_epi32(m2, 0xea), 6, 7) }
   SPLIT(0) SPLIT(1) SPLIT(2) SPLIT(3) SPLIT(4) SPLIT(5) SPLIT(6) SPLIT(7)
   for (;;) {
     // the hash of the names, as the offsets of their slots
     V a = fold(k0, k2, k1, k3), b = fold(k4, k6, k5, k7);
-    V h = _mm256_xor_si256(DWORDS(a, b, 0x88), _mm256_slli_epi32(DWORDS(a, b, 0xdd), 5));
-    h = _mm256_mullo_epi32(h, factor);
+    V h = _mm256_add_epi32(_mm256_madd_epi16(DWORDS(a, b, 0x88), factor), _mm256_madd_epi16(DWORDS(a, b, 0xdd), factor2));
     const V g = _mm256_and_si256(_mm256_xor_si256(h, _mm256_srli_epi32(h, 15)), _mm256_set1_epi32(GROUPS - 1)); // as in group()
-    h = _mm256_and_si256(_mm256_srlv_epi32(h, shift), mask);
+    h = _mm256_and_si256(_mm256_srli_epi32(h, 4), mask);
     _mm256_store_si256((V *)off, h);
     if (moved) {
       _mm256_store_si256((V *)groups, g);
@@ -392,18 +390,26 @@ INLINE void rounds_of_eight(Table *t, i32 rounds, const int fetch, const int mov
 
     // The temperatures, from the eight bytes before the end of the row: lo = .. .. .. c0, hi = c1 c2 '.' c4.
     // c1 is a digit, or '-' (then c0 is ';'), or ';' (then c0 belongs to the name).
+#define TWO(i, j) _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_loadu_si128((X *)(p##i - 17))), _mm_loadu_si128((X *)(p##j - 17)), 1)
+    a = _mm256_unpackhi_epi64(TWO(0, 1), TWO(2, 3)), b = _mm256_unpackhi_epi64(TWO(4, 5), TWO(6, 7));
+    V lo = DWORDS(a, b, 0x88), hi = DWORDS(a, b, 0xdd);
+    // the sign: c0 as it is, or ';' turned into '-', or a byte that no name ends with
+    V s = _mm256_broadcastsi128_si256(_mm_setr_epi8(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, -1, 0, '-' ^ ';', 0, 0));
+    s = _mm256_cmpeq_epi32(_mm256_xor_si256(_mm256_shuffle_epi8(s, hi), _mm256_srli_epi32(lo, 24)), _mm256_set1_epi32('-'));
+    V v = _mm256_broadcastsi128_si256(_mm_setr_epi8(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 0, 0, 0, 0, 0, 0));
+    v = _mm256_maddubs_epi16(_mm256_shuffle_epi8(v, hi), _mm256_set1_epi32(0x01000a64));
+    v = _mm256_madd_epi16(v, _mm256_or_si256(s, _mm256_set1_epi16(1)));
+    x = _mm256_add_epi32(v, _mm256_set1_epi32(BIAS));
 
-    a = quads(p0 - 9, p2 - 9, p1 - 9, p3 - 9), b = quads(p4 - 9, p6 - 9, p5 - 9, p7 - 9);
-    lo = DWORDS(a, b, 0x88); hi = DWORDS(a, b, 0xdd);
     d = DIFFERS(0);
     if (--rounds <= 0) break;
-SPLIT(0) COMPARE(1) SPLIT(1) COMPARE(2) SPLIT(2) COMPARE(3) SPLIT(3) {V s = _mm256_broadcastsi128_si256(_mm_setr_epi8(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, -1, 0, '-' ^ ';', 0, 0)); s = _mm256_cmpeq_epi32(_mm256_xor_si256(_mm256_shuffle_epi8(s, hi), _mm256_srli_epi32(lo, 24)), _mm256_set1_epi32('-')); V v = _mm256_broadcastsi128_si256(_mm_setr_epi8(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 0, 0, 0, 0, 0, 0)); v = _mm256_maddubs_epi16(_mm256_shuffle_epi8(v, hi), _mm256_set1_epi32(0x01000a64)); v = _mm256_madd_epi16(v, _mm256_or_si256(s, _mm256_set1_epi16(1))); x = _mm256_add_epi32(v, _mm256_set1_epi32(BIAS));  }COMPARE(4) SPLIT(4) COMPARE(5) SPLIT(5) COMPARE(6) SPLIT(6) COMPARE(7) SPLIT(7) 
+    SPLIT(0) COMPARE(1) SPLIT(1) COMPARE(2) SPLIT(2) COMPARE(3) SPLIT(3) COMPARE(4) SPLIT(4) COMPARE(5) SPLIT(5) COMPARE(6) SPLIT(6) COMPARE(7) SPLIT(7)
     if (unlikely(!_mm256_testz_si256(d, d))) lookup(t, ALL, 2, off);
     ADD
   }
   COMPARE(1) COMPARE(2) COMPARE(3) COMPARE(4) COMPARE(5) COMPARE(6) COMPARE(7)
   if (!_mm256_testz_si256(d, d)) lookup(t, ALL, 1, off);
-  {V s = _mm256_broadcastsi128_si256(_mm_setr_epi8(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, -1, 0, '-' ^ ';', 0, 0)); s = _mm256_cmpeq_epi32(_mm256_xor_si256(_mm256_shuffle_epi8(s, hi), _mm256_srli_epi32(lo, 24)), _mm256_set1_epi32('-')); V v = _mm256_broadcastsi128_si256(_mm_setr_epi8(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 0, 0, 0, 0, 0, 0)); v = _mm256_maddubs_epi16(_mm256_shuffle_epi8(v, hi), _mm256_set1_epi32(0x01000a64)); v = _mm256_madd_epi16(v, _mm256_or_si256(s, _mm256_set1_epi16(1))); x = _mm256_add_epi32(v, _mm256_set1_epi32(BIAS));  } ADD
+  ADD
   memcpy(t->p, ALL, sizeof t->p);
 }
 APART void run(Table *t, i32 rounds) { rounds_of_eight(t, rounds, 0, 0); }
@@ -551,14 +557,29 @@ static double mean(const Total *t) {
 }
 
 
-int main(int argc,char**argv){
-  u64 W=argc>2?atoi(argv[2])*1024:1024*1024; int R=(300u<<20)/W;
-  file=open(argv[1],O_RDONLY); Table T={0},*t=&T;
-  u64 slots=sizeof(Slot)<<LARGE, bytes=slots+sizeof(Long)*LONGS; t->base=reserve(bytes,0); madvise(t->base,bytes,MADV_HUGEPAGE); t->longs=(Long*)(t->base+slots);
+
+static u8 *data; static u64 W, rows; static int NT; static volatile int stop, ready; static double passes[64];
+static void *turn(void *a) {
+  int me = (int)(long)a; cpu_set_t c; CPU_ZERO(&c); CPU_SET(NT == 1 ? 1 : me, &c); sched_setaffinity(0, sizeof c, &c);
+  Table T = {0}, *t = &T;
+  u64 slots = sizeof(Slot) << LARGE, bytes = slots + sizeof(Long) * LONGS; t->base = reserve(bytes, 0); madvise(t->base, bytes, MADV_HUGEPAGE); t->longs = (Long *)(t->base + slots);
   t->bits=SMALL,t->factor=MUL,t->patience=500;
-  t->used=malloc(MAX_NAMES*4); t->totals=malloc(MAX_NAMES*sizeof(Total));
-  u8*b=reserve(W+2*HUGE,0); madvise(b,W+2*HUGE,MADV_HUGEPAGE); b+=4096; b[-1]='\n';
-  pread(file,b,W+256,0); u64 rows=0; for(u64 i=0;i<W;i++) rows+=b[i]=='\n';
-  for(int k=0;k<60;k++) scan(t,0,b,b+W);
-  double best=1e9; for(int q=0;q<8;q++){u64 a=__rdtsc(); for(int k=0;k<R/8;k++) scan(t,0,b,b+W); double c=(double)(__rdtsc()-a)/(R/8)/rows*8*FREQ; if(c<best)best=c;}
-  printf("%-10s %6.1f cycles per 8 rows, n %u\n",argv[0],best,t->n); fflush(stdout); _exit(0);}
+  t->used = malloc(MAX_NAMES * 4); t->totals = malloc(MAX_NAMES * sizeof(Total));
+  u8 *b = reserve(W + 2 * HUGE, 0); madvise(b, W + 2 * HUGE, MADV_HUGEPAGE); b += 4096; b[-1] = '\n'; memcpy(b, data, W + 256);
+  for (int k = 0; k < 60; k++) scan(t, 0, b, b + W);
+  __atomic_add_fetch(&ready, 1, 5); while (ready < NT);
+  double best = 1e18;
+  for (int q = 0; q < 12; q++) { // the median of short stretches would do, too; the sum over the threads is what counts
+    u64 s = __rdtsc(); int n = 0; while (__rdtsc() - s < 40000000) { for (int k = 0; k < 8; k++) scan(t, 0, b, b + W); n += 8; }
+    double x = (double)(__rdtsc() - s) / n; if (x < best) best = x;
+  }
+  passes[me] = best;
+  __atomic_sub_fetch(&ready, 1, 5); while (ready > 0 && !stop) scan(t, 0, b, b + W); // keeps the others company
+  stop = 1; return 0;
+}
+int main(int argc, char **argv) {
+  W = 1024 * 1024; NT = atoi(argv[2]); file = open(argv[1], O_RDONLY); data = malloc(W + 256); if (pread(file, data, W + 256, 0) < 0) return 1;
+  for (u64 i = 0; i < W; i++) rows += data[i] == '\n';
+  pthread_t h[64]; for (int i = 0; i < NT; i++) pthread_create(h + i, 0, turn, (void *)(long)i); for (int i = 0; i < NT; i++) pthread_join(h[i], 0);
+  double s = 0; for (int i = 0; i < NT; i++) s += passes[i] / NT; printf("%s %.2f\n", argv[0], s / rows * 8); fflush(stdout); _exit(0);
+}

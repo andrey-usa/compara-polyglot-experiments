@@ -26,5 +26,5 @@ jobs:
         shell: bash
         run: |
           cpu=$(lscpu | sed -n 's/^Model name: *//p' | head -1)
-          { lscpu | grep -E '^(Thread|L1d)'; loops/run.sh 7; } 2>&1 | tee out.txt
+          { lscpu | grep -E '^(Thread|L1d)'; loops/run.sh 6; } 2>&1 | tee out.txt
           python3 -c 'import sys; print("::notice title=" + sys.argv[1] + "::" + open("out.txt").read()[:3500].replace("%", "%25").replace("\n", "%0A"))' "$cpu"
