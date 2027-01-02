@@ -21,10 +21,13 @@ extern fn @"llvm.x86.avx2.pmadd.ub.sw"(V, @Vector(32, i8)) H;
 extern fn @"llvm.x86.avx2.pmadd.wd"(H, H) I;
 const pick = @"llvm.x86.avx2.pshuf.b";
 
-const small = 17; // log2 of the slots at first,
-const large = 20; // and once there are more than
-const many = 1500; // so many names: fewer clashes
-const long_bits = 14;
+const small = 15; // log2 of the slots,
+const large = 17; // and of more than
+const many = 11000; // so many names
+const few = 600; // up to so many, a good factor for the hash is enough to keep them apart
+const groups = 4096; // and more are moved in so many groups
+const some_patience = 500; // so many rounds may have a name that isn't where its hash says before the table is arranged anew
+const long_bits = 16;
 const longs = 1 << long_bits;
 const max_names = 40000;
 const unit = 8 << 20; // what a thread takes from the file at a time,
@@ -32,21 +35,27 @@ const window = 1 << 20; // and what it copies of that at a time
 const huge = 2 << 20;
 const ahead = 384; // how far to prefetch in a mapped file: the table's cache misses make the processor's own prefetching lose its way
 const piece = 70000; // what a lane gets at a time; no power of two, or the lanes would compete for the same cache sets
+const calm = 256; // after so many rounds without a surprise the quick loop is tried,
+const quick_rounds = 1024; // and it runs so many before its places in the file are kept
+const row_max = 33; // the most that a round takes of a lane, except for longer rows, which it counts
+const flush_after = 2 * unit; // after so many bytes the sums are moved to the totals: at most 2.8 million rows, half of them in each sum
+const flush_moved_after = 128 << 20; // the same for a table that is `moved`
 const sum_bits = 36;
 const bias = 1000; // keeps the sums above zero
-const mul: u32 = 0x9E3779B1;
+const mul: u32 = 0x9E3779B1; // the first factor
 const K: u64 = 0x9E3779B97F4A7C15;
 
 const Acc = extern struct {
-    sum: u64, // count << 36 | sum of (t + 1000)
-    min: i32, // lowest of t + 1000 and of -(t + 1000)
+    sum: u64, // of (t + 1000) << 32 | (1000 - t), which gives the sum of t and the count: see flush. In a `moved` table: count << 36 | sum of (t + 1000)
+    min: i32, // lowest of t + 1000 and of 1000 - t; in a `moved` table of -(t + 1000)
     neg: i32,
 };
+const empty: [2]Acc = @splat(.{ .sum = 0, .min = std.math.maxInt(i32), .neg = std.math.maxInt(i32) });
 const Slot = extern struct {
     key: [32]u8, // a name of up to 27 bytes, or the stand-in of a longer one
     acc: [2]Acc, // lanes 0, 2, 4, 6 use the first and 1, 3, 5, 7 the second, so two rows of one station can be added at once
 };
-const Long = extern struct { name: [128]u8, key: [32]u8 };
+const Long = extern struct { name: [128]u8 align(128) }; // with zeros after its end; all zeros: a free entry
 const Total = struct { n: u64, sum: i64, min: i32, max: i32 };
 
 const first32: [64]u8 align(64) = @as([32]u8, @splat(0xff)) ++ @as([32]u8, @splat(0)); // first32 + 32 - n keeps the first n of 32 bytes
@@ -128,6 +137,13 @@ inline fn quads(a: Row32, c: Row32, b: Row32, d: Row32) Q {
     const y = @Vector(2, f64){ @bitCast(word(b)), @bitCast(word(d)) };
     return @bitCast(std.simd.join(x, y));
 }
+/// The eight bytes before the '\n' of four rows, given the starts of the next rows: a c b d.
+inline fn endsOf(a: Row32, b: Row32, c: Row32, d: Row32) Q {
+    const P = *align(1) const @Vector(2, u64);
+    const x = std.simd.join(@as(P, @ptrCast(a - 17)).*, @as(P, @ptrCast(b - 17)).*);
+    const y = std.simd.join(@as(P, @ptrCast(c - 17)).*, @as(P, @ptrCast(d - 17)).*);
+    return @shuffle(u64, x, y, [4]i32{ 1, ~@as(i32, 1), 3, ~@as(i32, 3) });
+}
 /// The lower (0) or upper (1) halves of the eight words, in the order of `at`.
 inline fn halves(a: Q, b: Q, comptime i: i32) D {
     return @shuffle(u32, @as(D, @bitCast(a)), @as(D, @bitCast(b)), [8]i32{ i, 2 + i, ~i, ~(2 + i), 4 + i, 6 + i, ~(4 + i), ~(6 + i) });
@@ -146,6 +162,93 @@ noinline fn elsewhere(comptime n: usize, words: [n]u64) u32 {
     }
     return @truncate(h);
 }
+/// What the hash of a name is made of,
+inline fn folded(k: V) u32 {
+    const q: Q = @bitCast(k);
+    const w = q[0] ^ q[1];
+    return @as(u32, @truncate(w)) ^ @as(u32, @truncate(w >> 32)) << 5;
+}
+/// and its group, from the hash.
+inline fn group(x: u32) u32 {
+    return (x ^ x >> 15) & (groups - 1);
+}
+/// The factor that puts the fewest of these names in the slot of another.
+fn bestFactor(names: []const Slot, bits: u5) u32 {
+    const taken = reserve(@as(usize, 1) << bits, 0)[0 .. @as(usize, 1) << bits];
+    var best = mul;
+    var least: u32 = std.math.maxInt(u32);
+    var f = mul;
+    for (0..100) |_| {
+        var clashes: u32 = 0;
+        @memset(taken, 0);
+        for (names) |*s| {
+            const t = &taken[folded(s.key) *% f >> @intCast(32 - @as(u32, bits))];
+            clashes += t.*;
+            t.* = 1;
+        }
+        if (clashes < least) {
+            least = clashes;
+            best = f;
+        }
+        if (least == 0) break;
+        f = f *% 0x915F77F5 | 1;
+    }
+    return best;
+}
+/// For each group of names, how far to move its slots so that no two names share one: first the large groups, while there is room.
+fn bestMoves(names: []const Slot, bits: u5, f: u32, moves: *[groups]u32) void {
+    const slots = @as(usize, 1) << bits;
+    const taken = reserve(slots, 0)[0..slots];
+    const where: [*]u32 = @ptrCast(@alignCast(reserve(4 * names.len, 0)));
+    var start: [groups + 2]u32 = @splat(0);
+    for (names) |*s| start[group(folded(s.key) *% f) + 2] += 1;
+    var largest: u32 = 0;
+    for (2..groups + 2) |g| {
+        largest = @max(largest, start[g]);
+        start[g] += start[g - 1];
+    }
+    for (names) |*s| {
+        const x = folded(s.key) *% f;
+        const place = &start[group(x) + 1];
+        where[place.*] = x >> @intCast(32 - @as(u32, bits));
+        place.* += 1;
+    }
+    var n = @min(largest, 32);
+    while (n > 0) : (n -= 1) for (moves, 0..) |*move, g| {
+        const own = where[start[g]..start[g + 1]];
+        if (@min(own.len, 32) != n) continue;
+        var best: u32 = 0;
+        var least: u32 = std.math.maxInt(u32);
+        var m: u32 = 0;
+        for (0..256) |_| {
+            var clashes: u32 = 0;
+            for (own) |a| clashes += taken[a ^ m];
+            if (clashes < least) {
+                least = clashes;
+                best = m;
+            }
+            if (least == 0) break;
+            m = (m + 0x2F35) & @as(u32, @intCast(slots - 1));
+        }
+        for (own) |a| taken[a ^ best] = 1;
+        move.* = best << 6;
+    };
+}
+/// The start of the row that is n rows after the one at p.
+fn skip(start: Row32, rows: u32) Row32 {
+    var p = start;
+    var n = rows;
+    while (n > 0) : (p += 32) {
+        var m: u32 = @bitCast(load(p) == @as(V, @splat('\n')));
+        const here = @popCount(m);
+        if (here >= n) {
+            for (1..n) |_| m &= m - 1;
+            return p + @ctz(m) + 1;
+        }
+        n -= here;
+    }
+    return p;
+}
 /// The start of the row that ends before p.
 inline fn rowBefore(end: Row32) Row32 {
     var p = end - 1;
@@ -161,9 +264,16 @@ const Table = struct {
     n: u32 = 0,
     nlong: u32 = 0,
     bits: u5 = small,
+    factor: u32 = mul,
+    moved: bool = false,
+    clashes: u32 = 0, // rounds with a name that wasn't where its hash says, since the last arrangement,
+    patience: u32 = some_patience, // and how many are put up with
+    wait: i32 = calm, // rounds to go without a surprise before the quick loop is tried again
+    waits: i32 = calm,
+    wide: bool = false, // a name of 27 bytes is known, for which it can't be used
     used: [*]u32,
     totals: [*]Total,
-    old: [*]Slot, // room for growing
+    moves: [groups]u32 align(64) = undefined, // what is added to the slots of each group of names (by exclusive or), if `moved`
     p: [8]Row32 = undefined,
     end: [8]Row32 = undefined,
 
@@ -172,14 +282,12 @@ const Table = struct {
         const bytes = slots + @sizeOf(Long) * longs;
         const base = reserve(bytes, 0);
         hugePages(base, bytes);
-        const lists = mmap(0, max_names * (@sizeOf(Total) + @sizeOf(u32)) + (many + 64 * 1024) * @sizeOf(Slot), prot_read | 2, map_private | map_anonymous, no_file, 0);
-        const used = lists + max_names * @sizeOf(Total);
+        const lists = mmap(0, max_names * (@sizeOf(Total) + @sizeOf(u32)), prot_read | 2, map_private | map_anonymous, no_file, 0);
         return .{
             .base = base,
             .long = @ptrCast(@alignCast(base + slots)),
             .totals = @ptrFromInt(lists),
-            .used = @ptrFromInt(used),
-            .old = @ptrFromInt(used + max_names * @sizeOf(u32)),
+            .used = @ptrFromInt(lists + max_names * @sizeOf(Total)),
         };
     }
     inline fn slot(t: *const Table, h: usize) *Slot {
@@ -188,10 +296,10 @@ const Table = struct {
 
     /// The offset of the slot of this key; a new key gets one.
     noinline fn find(t: *Table, k: V) u32 {
-        const q: Q = @bitCast(k);
-        const w = q[0] ^ q[1];
         const mask = ((@as(u32, 1) << t.bits) - 1) << 6;
-        var h = ((@as(u32, @truncate(w)) ^ @as(u32, @truncate(w >> 32)) << 5) *% mul >> (26 - t.bits)) & mask;
+        const x = folded(k) *% t.factor;
+        var h = x >> (26 - t.bits) & mask;
+        if (t.moved) h ^= t.moves[group(x)];
         var tries: u32 = 1;
         while (true) : (tries += 1) {
             const s = t.slot(h);
@@ -200,7 +308,8 @@ const Table = struct {
             if (none(key)) {
                 if (t.n == max_names) fail("too many names");
                 s.key = k;
-                s.acc = @splat(.{ .sum = 0, .min = std.math.maxInt(i32), .neg = std.math.maxInt(i32) });
+                s.acc = empty;
+                if (s.key[31] == 0 and s.key[26] != 0) t.wide = true;
                 t.used[t.n] = h;
                 t.totals[t.n] = .{ .n = 0, .sum = 0, .min = 9999, .max = -9999 };
                 t.n += 1;
@@ -209,29 +318,31 @@ const Table = struct {
             h = (if (tries == 8) elsewhere(4, @bitCast(k)) else h + 64) & mask;
         }
     }
-    noinline fn grow(t: *Table) void {
+    /// Gives the names known by now places without clashes: a name that isn't where its hash says costs far more than another.
+    noinline fn arrange(t: *Table) void {
+        @branchHint(.cold);
+        t.flush(); // `moved` changes the form of the sums, which are empty now
         const n = t.n;
-        for (t.used[0..n], 0..) |h, i| {
-            t.old[i] = t.slot(h).*;
+        const old: [*]Slot = @ptrCast(@alignCast(reserve(n * @sizeOf(Slot), 0)));
+        const totals: [*]Total = @ptrCast(@alignCast(reserve(n * @sizeOf(Total), 0)));
+        @memcpy(totals[0..n], t.totals[0..n]);
+        for (t.used[0..n], old) |h, *s| {
+            s.* = t.slot(h).*;
             t.slot(h).* = std.mem.zeroes(Slot);
         }
-        t.bits = large;
+        t.bits = if (n > many) large else small;
+        t.moved = n > few;
+        t.factor = if (t.moved) mul else bestFactor(old[0..n], t.bits);
+        if (t.moved) bestMoves(old[0..n], t.bits, t.factor, &t.moves);
         t.n = 0;
-        for (t.old[0..n], 0..) |*s, i| {
-            const total = t.totals[i]; // find() sets it anew
-            t.slot(t.find(s.key)).acc = s.acc;
-            t.totals[i] = total;
-        }
+        for (old[0..n]) |*s| _ = t.find(s.key);
+        @memcpy(t.totals[0..n], totals[0..n]);
     }
-    noinline fn newLong(t: *Table, i: usize, p: Row32, n: usize, hash: u64) void {
+    noinline fn newLong(t: *Table, i: usize, p: Row32, n: usize) void {
         @branchHint(.cold);
         t.nlong += 1;
-        if (t.nlong == longs) fail("too many names");
-        const s = &t.long[i];
-        @memcpy(s.name[0..n], p[0..n]);
-        s.key[0..8].* = @bitCast(hash);
-        s.key[8..12].* = @bitCast(@as(u32, @intCast(i)));
-        s.key[31] = 1;
+        if (t.nlong == longs / 2) fail("too many names");
+        @memcpy(t.long[i].name[0..n], p[0..n]);
     }
     /// A row of more than 32 bytes, its first in r0. Returns the key that stands in for its name; e becomes the offset of its last byte.
     inline fn longRow(t: *Table, p: Row32, r0: V, e: *usize) V {
@@ -246,18 +357,20 @@ const Table = struct {
         var i: usize = hash >> (64 - long_bits);
         var tries: u32 = 1;
         while (true) : (tries += 1) {
-            const s = &t.long[i];
-            var x: V = @splat(0);
-            inline for (0..4) |j| x |= load(@as(Row32, &s.name) + 32 * j) ^ v[j];
+            const q: Row32 = &t.long[i].name;
+            // The second half of the entry is looked at only for a name that has one, which spares a cache miss: else an entry that is the same so far has ended, too.
+            const rest = hold(if (n < 64) @as(Row32, &first128) + 128 else q + 64);
+            const x = (load(q) ^ v[0]) | (load(q + 32) ^ v[1]) | (load(rest) ^ v[2]) | (load(rest + 32) ^ v[3]);
             if (!none(x)) {
                 @branchHint(.unlikely);
-                if (s.key[31] != 0) {
+                if (word(q) != 0) {
                     i = (if (tries == 8) elsewhere(16, @bitCast(v)) else i + 1) & (longs - 1);
                     continue;
                 }
-                t.newLong(i, p, n, hash);
+                t.newLong(i, p, n);
             }
-            return s.key;
+            // made here and not kept in the entry, so that nothing has to wait for it
+            return @bitCast(Q{ hash, i, 0, 1 << 56 });
         }
     }
     noinline fn keyAt(t: *Table, p: Row32, e: *usize) V {
@@ -278,16 +391,19 @@ const Table = struct {
             v += (c[4] - '0') * 100;
             negative = c[5] == '-';
         }
-        v = bias + if (negative) -v else v;
+        if (negative) v = -v;
+        const x = bias + v;
+        const neg = if (t.moved) -x else bias - v;
         const a = &t.slot(h).acc[0];
-        a.sum += @as(u64, @intCast(v)) | 1 << sum_bits;
-        a.min = @min(a.min, v);
-        a.neg = @min(a.neg, -v);
+        a.sum += if (t.moved) @as(u64, @intCast(x)) | 1 << sum_bits else @as(u64, @intCast(x)) << 32 | @as(u64, @intCast(neg));
+        a.min = @min(a.min, x);
+        a.neg = @min(a.neg, neg);
         return p + 1;
     }
     /// Some name of the round is not where its hash says. The rows are `back` rows before p.
     noinline fn lookup(t: *Table, p: *const [8]Row32, back: u32, off: *volatile [8]u32) void {
         @branchHint(.cold);
+        t.clashes += 1;
         var q = p.*;
         for (&q) |*r| for (0..back) |_| {
             r.* = rowBefore(r.*);
@@ -311,13 +427,13 @@ const Table = struct {
     }
 
     /// Finds the ends of the name and of the row of a lane, keeps the name, goes to the next row.
-    inline fn split(t: *Table, comptime fetch: bool, p: *Row32, table: Row32, rounds: *i32) V {
+    inline fn split(t: *Table, comptime fetch: bool, comptime quick: bool, p: *Row32, table: Row32, rounds: *i32) V {
         if (fetch) @prefetch(p.* + ahead, .{ .rw = .read, .locality = 3, .cache = .data });
         const r = load(p.*);
         const m = ends(r);
         const last: usize = @ctz(m & (m -% 1));
         var k: V = undefined;
-        if (last == 32) {
+        if (!quick and last == 32) {
             @branchHint(.unlikely);
             var e: usize = undefined;
             k = t.longRow(p.*, r, &e);
@@ -325,6 +441,7 @@ const Table = struct {
             p.* = hold(p.* + e + 1);
         } else {
             k = keep(r, table, @ctz(m));
+            if (quick) k = holdVector(k); // else it is put off, past the way out
             p.* = hold(p.* + last + 1);
         }
         return k;
@@ -343,7 +460,20 @@ const Table = struct {
         a.* = @shuffle(u64, new, undefined, [2]i32{ 0, 1 });
         b.* = @shuffle(u64, new, undefined, [2]i32{ 2, 3 });
     }
-    inline fn add(base: [*]u8, off: *volatile [8]u32, x: I) void {
+    /// The temperatures, in the form of a table that is `moved` or not.
+    inline fn add(base: [*]u8, off: *volatile [8]u32, t: I, comptime moved: bool) void {
+        const x = t +% @as(I, @splat(bias));
+        if (!moved) {
+            const neg = @as(I, @splat(bias)) -% t;
+            // held, else the compiler runs out of registers
+            const low: I = @bitCast(holdVector(@bitCast(@shuffle(i32, x, neg, [8]i32{ 0, ~@as(i32, 0), 1, ~@as(i32, 1), 4, ~@as(i32, 4), 5, ~@as(i32, 5) }))));
+            add2(base, off, @bitCast(@shuffle(i32, low, undefined, [8]i32{ 1, 0, 0, 1, 5, 4, 4, 5 })), 0);
+            add2(base, off, @bitCast(@shuffle(i32, low, undefined, [8]i32{ 3, 2, 2, 3, 7, 6, 6, 7 })), 2);
+            const high = @shuffle(i32, x, neg, [8]i32{ 2, ~@as(i32, 2), 3, ~@as(i32, 3), 6, ~@as(i32, 6), 7, ~@as(i32, 7) });
+            add2(base, off, @bitCast(@shuffle(i32, high, undefined, [8]i32{ 1, 0, 0, 1, 5, 4, 4, 5 })), 4);
+            add2(base, off, @bitCast(@shuffle(i32, high, undefined, [8]i32{ 3, 2, 2, 3, 7, 6, 6, 7 })), 6);
+            return;
+        }
         const one: I = @splat(1 << (sum_bits - 32));
         const neg = @as(I, @splat(0)) -% x;
         const lower = [8]i32{ 0, ~@as(i32, 0), 1, ~@as(i32, 1), 4, ~@as(i32, 4), 5, ~@as(i32, 5) };
@@ -360,12 +490,15 @@ const Table = struct {
         add2(base, off, @shuffle(u64, s2, m2, right), 6);
     }
 
-    /// Rounds of eight rows, one per lane; every lane has at least 32 * rounds bytes left.
-    noinline fn run(t: *Table, comptime fetch: bool, start: i32) void {
+    /// Rounds of eight rows, one per lane; every lane has at least row_max * rounds bytes left. The quick loop returns how many are left.
+    /// quick: without a branch for long rows. With a name of up to 26 bytes the end of the row is among the first 33, so if it isn't among the 32 it is
+    /// the next. A longer name leads anywhere, but is in no slot while `wide` isn't set; on a name that isn't in its slot the quick loop ends.
+    noinline fn run(t: *Table, comptime fetch: bool, comptime moved: bool, comptime quick: bool, start: i32) i32 {
         var rounds = start;
         const base = t.base;
         var offsets: [8]u32 align(32) = undefined;
         const off: *volatile [8]u32 = &offsets;
+        const factor: D = @splat(t.factor);
         const shift: @Vector(8, u5) = @splat(@intCast(26 - @as(u32, t.bits)));
         const mask: D = @splat(((@as(u32, 1) << t.bits) - 1) << 6);
         const table = @as(Row32, &first32) + 32; // its address is a constant and takes no register
@@ -373,18 +506,25 @@ const Table = struct {
         var k: [8]V = undefined;
         var x: I = undefined;
         var d: V = undefined;
-        inline for (0..8) |i| k[i] = t.split(fetch, &p[i], table, &rounds);
+        inline for (0..8) |i| k[i] = t.split(fetch, quick, &p[i], table, &rounds);
         while (true) {
             // the hash of the names, as the offsets of their slots
             const n0 = fold(k[0], k[2], k[1], k[3]);
             const n1 = fold(k[4], k[6], k[5], k[7]);
-            const h = halves(n0, n1, 0) ^ (halves(n0, n1, 1) << @splat(5));
-            @as(*volatile D, @ptrCast(@alignCast(off))).* = ((h *% @as(D, @splat(mul))) >> shift) & mask;
+            const h = (halves(n0, n1, 0) ^ (halves(n0, n1, 1) << @splat(5))) *% factor;
+            @as(*volatile D, @ptrCast(@alignCast(off))).* = h >> shift & mask;
+            if (moved) {
+                var of_group: [8]u32 align(32) = undefined;
+                const g: *volatile [8]u32 = &of_group;
+                @as(*volatile D, @ptrCast(@alignCast(g))).* = (h ^ h >> @splat(15)) & @as(D, @splat(groups - 1)); // as in group()
+                inline for (0..8) |i| off[i] = hold(@as([*]const u32, &t.moves)[g[i]]) ^ off[i];
+            }
 
             // The temperatures, from the eight bytes before the end of the row: lo = .. .. .. c0, hi = c1 c2 '.' c4.
             // c1 is a digit, or '-' (then c0 is ';'), or ';' (then c0 belongs to the name).
-            const a = quads(p[0] - 9, p[2] - 9, p[1] - 9, p[3] - 9);
-            const b = quads(p[4] - 9, p[6] - 9, p[5] - 9, p[7] - 9);
+            // endsOf is better with the quick loop, and worse with many names.
+            const a = if (moved) quads(p[0] - 9, p[2] - 9, p[1] - 9, p[3] - 9) else endsOf(p[0], p[1], p[2], p[3]);
+            const b = if (moved) quads(p[4] - 9, p[6] - 9, p[5] - 9, p[7] - 9) else endsOf(p[4], p[5], p[6], p[7]);
             const lo = halves(a, b, 0);
             const hi = halves(a, b, 1);
             // the sign: c0 as it is, or ';' turned into '-', or a byte that no name ends with
@@ -392,27 +532,47 @@ const Table = struct {
             const s = @select(i32, sign == @as(D, @splat('-')), @as(I, @splat(-1)), @as(I, @splat(0)));
             const digits = pick(comptime twice(.{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 0, 0, 0, 0, 0, 0 }), @bitCast(hi));
             const pairs = @"llvm.x86.avx2.pmadd.ub.sw"(digits, comptime @bitCast(@as(D, @splat(0x01000a64))));
-            x = @"llvm.x86.avx2.pmadd.wd"(pairs, @bitCast(s | @as(I, @splat(0x00010001)))) +% @as(I, @splat(bias));
+            x = @"llvm.x86.avx2.pmadd.wd"(pairs, @bitCast(s | @as(I, @splat(0x00010001))));
 
             d = differs(base, off, k[0], 0);
             rounds -= 1;
             if (rounds <= 0) break;
             inline for (0..7) |i| {
-                k[i] = t.split(fetch, &p[i], table, &rounds);
+                k[i] = t.split(fetch, quick, &p[i], table, &rounds);
                 d = holdVector(d | differs(base, off, k[i + 1], i + 1));
             }
-            k[7] = t.split(fetch, &p[7], table, &rounds);
+            k[7] = t.split(fetch, quick, &p[7], table, &rounds);
             if (!none(d)) {
                 @branchHint(.unlikely);
+                if (quick) return rounds + 1;
                 const q = p;
                 t.lookup(&q, 2, off);
             }
-            add(base, off, x);
+            add(base, off, x, moved);
         }
         inline for (1..8) |i| d |= differs(base, off, k[i], i);
+        if (quick and !none(d)) return 1;
         t.p = p;
         if (!none(d)) t.lookup(&t.p, 1, off);
-        add(base, off, x);
+        add(base, off, x, moved);
+        return 0;
+    }
+    /// As many rounds as the lanes have bytes for, in the loop that suits.
+    fn runs(t: *Table, comptime fetch: bool, least: u32) void {
+        if (t.wait <= 0 and !t.wide and !t.moved) {
+            const rounds = @min(least / row_max, quick_rounds);
+            const left = t.run(fetch, false, true, rounds);
+            if (left > 0) { // those are for the other loop
+                for (&t.p) |*p| p.* = skip(p.*, @intCast(rounds - left));
+                t.waits *|= 2;
+                t.wait = t.waits;
+            }
+            return;
+        }
+        const rounds: i32 = @intCast(least / 32);
+        const clashes = t.clashes;
+        _ = if (t.moved) t.run(fetch, true, false, rounds) else t.run(fetch, false, false, rounds);
+        t.wait = if (t.clashes == clashes) t.wait -| rounds else t.waits;
     }
 
     inline fn remaining(t: *const Table, i: usize) isize {
@@ -433,7 +593,7 @@ const Table = struct {
         all: while (true) {
             var least: isize = std.math.maxInt(isize);
             for (0..8) |i| {
-                while (t.remaining(i) < 32) { // no round takes more of a lane than that, except for long rows, which it counts
+                while (t.remaining(i) < row_max) { // no round takes more of a lane than that, except for long rows, which it counts
                     while (@intFromPtr(t.p[i]) < @intFromPtr(t.end[i])) t.p[i] = t.oneRow(t.p[i]);
                     if (@intFromPtr(next) < stop) {
                         t.p[i] = rowAfter(next, to);
@@ -453,24 +613,34 @@ const Table = struct {
                 }
             }
             for (0..8) |i| least = @min(least, t.remaining(i));
-            t.run(fetch, @intCast(@divTrunc(least, 32)));
-            if (t.bits == small and t.n > many) t.grow();
+            t.runs(fetch, @intCast(least));
+            if (t.clashes > t.patience) {
+                t.arrange();
+                t.clashes = 0;
+                t.patience *= 2;
+            }
         }
         for (0..8) |i| while (@intFromPtr(t.p[i]) < @intFromPtr(t.end[i])) {
             t.p[i] = t.oneRow(t.p[i]);
         };
     }
-    /// Moves the sums to the totals, before a sum can run over.
+    /// Moves the sums to the totals, before one can run over. With n rows and x the sum of their t + 1000, a sum is x * 2^32 + 2000 * n - x:
+    /// divided by 2^32 - 1 that gives x, and 2000 * n as the rest, as long as both are smaller, for 2.1 million rows. That form takes fewer instructions,
+    /// but with many names it costs more to come by here so often: a `moved` table has the count above the sum, good for a hundred million rows.
     fn flush(t: *Table) void {
-        for (t.used[0..t.n], t.totals[0..t.n]) |h, *s| for (&t.slot(h).acc) |*a| {
-            const n: i64 = @intCast(a.sum >> sum_bits);
-            if (n == 0) continue;
-            s.n += @intCast(n);
-            s.sum += @as(i64, @intCast(a.sum & ((1 << sum_bits) - 1))) - n * bias;
-            s.min = @min(s.min, a.min - bias);
-            s.max = @max(s.max, -a.neg - bias);
-            a.sum = 0;
-        };
+        const one: u64 = std.math.maxInt(u32);
+        for (t.used[0..t.n], t.totals[0..t.n]) |h, *s| {
+            for (&t.slot(h).acc) |*a| {
+                if (a.sum == 0) continue;
+                const x = if (t.moved) a.sum & ((1 << sum_bits) - 1) else a.sum / one;
+                const n = if (t.moved) a.sum >> sum_bits else a.sum % one / (2 * bias);
+                s.n += n;
+                s.sum += @as(i64, @intCast(x)) - @as(i64, @intCast(n * bias));
+                s.min = @min(s.min, a.min - bias);
+                s.max = @max(s.max, @as(i32, if (t.moved) -bias else bias) - a.neg);
+            }
+            t.slot(h).acc = empty;
+        }
     }
     fn name(t: *const Table, i: usize) []const u8 {
         const key = &t.slot(t.used[i]).key;
@@ -516,7 +686,7 @@ fn work(out: *Table) void {
             tried += 1;
         }
         done += unit;
-        if (done >= 128 << 20) {
+        if (done >= @as(usize, if (t.moved) flush_moved_after else flush_after)) {
             t.flush();
             done = 0;
         }
@@ -554,6 +724,25 @@ fn copy(t: *Table, b: [*]u8, start: usize, last: usize) void {
 }
 
 const Result = struct { name: []const u8, t: Total };
+/// Adds a name of a thread to the rows, which `places` finds by a hash: the number of a row, plus one.
+fn join(rows: [*]Result, n: *u32, places: []u32, new: Result) void {
+    var h: u32 = @intCast(new.name.len);
+    for (new.name) |c| h = (h ^ c) *% mul;
+    h ^= h >> 15;
+    while (true) : (h +%= 1) {
+        const place = &places[h & (places.len - 1)];
+        if (place.* == 0) {
+            rows[n.*] = new;
+            n.* += 1;
+            place.* = n.*;
+            return;
+        }
+        const a = &rows[place.* - 1];
+        if (!std.mem.eql(u8, a.name, new.name)) continue;
+        a.t = .{ .n = a.t.n + new.t.n, .sum = a.t.sum + new.t.sum, .min = @min(a.t.min, new.t.min), .max = @max(a.t.max, new.t.max) };
+        return;
+    }
+}
 /// By UTF-16 units, as Java orders strings: what UTF-8 starts with 0xF0 and more comes before 0xEE and 0xEF.
 fn javaOrder(_: void, a: Result, b: Result) bool {
     const n = @min(a.name.len, b.name.len);
@@ -601,33 +790,26 @@ pub fn main(init: std.process.Init.Minimal) void {
     work(&tables[0]);
     for (threads[1..count]) |t| t.join();
 
-    var n: usize = 0;
-    for (tables[0..count]) |*t| n += t.n;
-    const rows: [*]Result = @ptrCast(@alignCast(reserve(n * @sizeOf(Result) + 1, 0)));
-    n = 0;
-    for (tables[0..count]) |*t| for (0..t.n) |i| {
-        rows[n] = .{ .name = t.name(i), .t = t.totals[i] };
-        n += 1;
-    };
+    // the threads' names joined, and then sorted: each name only once
+    var most: usize = 512;
+    for (tables[0..count]) |*t| most += t.n;
+    const rows: [*]Result = @ptrCast(@alignCast(reserve(most * @sizeOf(Result), 0)));
+    const room = std.math.ceilPowerOfTwo(usize, 2 * most) catch unreachable;
+    const places = @as([*]u32, @ptrCast(@alignCast(reserve(4 * room, 0))))[0..room];
+    var n: u32 = 0;
+    for (tables[0..count]) |*t| for (0..t.n) |i| join(rows, &n, places, .{ .name = t.name(i), .t = t.totals[i] });
     std.mem.sortUnstable(Result, rows[0..n], {}, javaOrder);
     const out = reserve(n * 140 + 16, 0);
     var w = out;
     put(&w, "{");
-    var i: usize = 0;
-    while (i < n) {
-        var t = rows[i].t;
-        const name = rows[i].name;
+    for (rows[0..n], 0..) |*row, i| {
+        const t = &row.t;
         if (i > 0) put(&w, ", ");
-        i += 1;
-        while (i < n and std.mem.eql(u8, name, rows[i].name)) : (i += 1) {
-            const o = rows[i].t;
-            t = .{ .n = t.n + o.n, .sum = t.sum + o.sum, .min = @min(t.min, o.min), .max = @max(t.max, o.max) };
-        }
-        put(&w, name);
+        put(&w, row.name);
         put(&w, "=");
         tenths(&w, t.min);
         put(&w, "/");
-        tenths(&w, mean(t));
+        tenths(&w, mean(t.*));
         put(&w, "/");
         tenths(&w, t.max);
     }
