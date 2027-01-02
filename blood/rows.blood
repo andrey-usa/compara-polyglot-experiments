@@ -12,20 +12,28 @@
 /// writes to SPARE, black_box and expect. Without them the main loop has half as many instructions again.
 namespace rows
 
-priv const SMALL: u32 = 17 // log2 of the slots at first,
-priv const LARGE: u32 = 20 // and once there are more than
-priv const MANY: u32 = 1500 // so many names: fewer clashes
-priv const LONG_BITS: u64 = 14
-priv const LONGS: u64 = 16384
+priv const SMALL: u32 = 15 // log2 of the slots,
+priv const LARGE: u32 = 17 // and of more than
+priv const MANY: u64 = 11000 // so many names
+priv const FEW: u64 = 600 // up to so many, a good factor for the hash is enough to keep them apart
+priv const GROUPS: u32 = 4096 // and more are moved in so many groups
+priv const PATIENCE: u32 = 500 // so many rounds may have a name that isn't where its hash says before the table is arranged anew
+priv const LONG_BITS: u64 = 16
+priv const LONGS: u64 = 65536
 priv const MAX_NAMES: u32 = 40000
 priv const UNIT: u64 = 8388608 // what a thread takes from the file at a time,
 priv const WINDOW: u64 = 1048576 // and what it copies of that at a time
 priv const HUGE: u64 = 2097152
 priv const AHEAD: u64 = 384 // how far to prefetch in a mapped file: the table's cache misses make the processor's own prefetching lose its way
 priv const PIECE: u32 = 70000 // what a lane gets at a time; no power of two, or the lanes would compete for the same cache sets
+priv const CALM: i32 = 256 // after so many rounds without a surprise the quick loop is tried,
+priv const QUICK_ROUNDS: u32 = 1024 // and it runs so many before its places in the file are kept
+priv const ROW: u32 = 33 // the most that a round takes of a lane, except for longer rows, which it counts
+priv const FLUSH: u64 = 16777216 // after so many bytes the sums are moved to the totals: at most 2.8 million rows, half of them in each sum
+priv const FLUSH_MOVED: u64 = 134217728 // the same for a table that is `moved`
 priv const SUM_BITS: u64 = 36
 priv const BIAS: i32 = 1000 // keeps the sums above zero
-priv const MUL: u32 = 0x9E37_79B1
+priv const MUL: u32 = 0x9E37_79B1 // the first factor
 priv const K: u64 = 0x9E37_79B9_7F4A_7C15
 priv const MAX32: u32 = 0x7fff_ffff
 priv const MAX_THREADS: u64 = 128
@@ -35,25 +43,34 @@ priv const REGIONS: u64 = 0x1000_0000_0000
 // 130 MB and not 128: AMD's processors guess the place in the L1 cache from bits 12 to 27 of the address. If the regions had those in common,
 // two threads on one core would keep pushing each other's data out.
 priv const REGION_SIZE: u64 = 0x820_0000
-// It begins with the offsets of the slots of the eight rows at work. Then the slots: 32 bytes for a name of up to 27 bytes, or for the stand-in of a
-// longer one, and two accumulators of 16. Lanes 0, 2, 4, 6 use the first and 1, 3, 5, 7 the second, so two rows of one station can be added at once.
-// An accumulator: count << 36 | sum of (t + 1000) in eight bytes, then the lowest of t + 1000 and of -(t + 1000) in four each.
-priv const SLOTS: u64 = 64
-priv const LONG: u64 = 0x400_0040 // the longer names: 128 bytes for the name, 32 for its stand-in
-priv const LONG_SIZE: u64 = 160
-priv const TOTALS: u64 = 0x440_0000 // per name: count, sum, lowest, highest
+// It begins with the offsets of the slots of the eight rows at work, and the groups of their names. Then the slots: 32 bytes for a name of up to 27 bytes,
+// or for the stand-in of a longer one, and two accumulators of 16. Lanes 0, 2, 4, 6 use the first and 1, 3, 5, 7 the second, so two rows of one station can
+// be added at once. An accumulator: the sum of (t + 1000) << 32 | (1000 - t) in eight bytes, which gives the sum of t and the count, see flush; then the
+// lowest of t + 1000 and of 1000 - t in four each. If the table is `moved`: count << 36 | sum of (t + 1000), the lowest of t + 1000 and of -(t + 1000).
+priv const SLOTS: u64 = 0 // so that the loop needs one register for these and the text
+priv const NOTHING: u64 = 0x80_0000 // zeros, between the slots and
+priv const LONG: u64 = 0x80_0080 // the longer names, with zeros after their end; all zeros: a free entry
+priv const LONG_SIZE: u64 = 128
+priv const MOVES: u64 = 0x100_1000 // what is added to the slots of each group of names (by exclusive or), if `moved`
+priv const TOTALS: u64 = 0x120_0000 // per name: count, sum, lowest, highest
 priv const TOTAL_SIZE: u64 = 24
-priv const USED: u64 = 0x450_0000 // per name: its slot
-priv const SPARE: u64 = 0x454_0000 // written and never read: what is stored here has to be ready by then, and in 64 bits
-priv const OLD: u64 = 0x458_0000 // room for growing
-priv const COPY: u64 = 0x4C0_0000
-priv const VIEW_LEAD: u64 = 0x520_0000
-priv const VIEW: u64 = 0x540_0000
-priv const REGION_END: u64 = 0x5E0_0000
-// The same for all threads: MASKS + (n ^ 31) keeps the first n of 32 bytes, for n < 32; for the names in the main loop, of 1 to 27 bytes, it lies
+priv const USED: u64 = 0x130_0000 // per name: its slot
+priv const SPARE: u64 = 0x134_0000 // written and never read: what is stored here has to be ready by then, and in 64 bits
+priv const IN_GROUPS: u64 = 0x136_0000 // the groups of eight names
+priv const OLD: u64 = 0x138_0000 // room for arranging the table anew: its slots,
+priv const OLD_TOTALS: u64 = 0x160_0000
+priv const TAKEN: u64 = 0x170_0000 // a byte per slot,
+priv const START: u64 = 0x172_0000 // where the names of a group begin,
+priv const WHERE: u64 = 0x174_0000 // and the slots that their hashes say
+priv const COPY: u64 = 0x1A0_0000
+priv const VIEW_LEAD: u64 = 0x1E0_0000
+priv const VIEW: u64 = 0x200_0000
+priv const REGION_END: u64 = 0x2A0_0000
+// The same for all threads: MASKS + (n ^ 31) keeps the first n of 32 bytes, for n <= 32; for the names in the main loop, of 1 to 27 bytes, it lies
 // within a cache line. MASKS128 + (n ^ 127) keeps the first n of 128.
 priv const MASKS: u64 = 0x7000_0000
 priv const MASKS128: u64 = 0x7000_0080
+priv const PLACES: u64 = 0x1000_0000 // for joining the names of the threads
 
 shareable extern service Sys {
     fn mmap(at: u64, len: u64, prot: i32, flags: i32, fd: i32, offset: u64) -> u64 = "mmap"
@@ -101,6 +118,8 @@ priv fn float(at: u64) -> f64 needs { std.Unsafe } { std.ffi.Ptr.read(std.ffi.Pt
 @inline(always)
 priv fn u8_to_u64(v: simd<u8, 32>) -> simd<u64, 4> { let b: [u8; 32] = std.simd.u8x32.to_array(v); std.simd.u64x4.load(b[0..32], 0) }
 @inline(always)
+priv fn u64_to_u8(v: simd<u64, 4>) -> simd<u8, 32> { let b: [u8; 32] = [0u8; 32]; std.simd.u64x4.store(v, mut b[0..32], 0); std.simd.u8x32.load(b[0..32], 0) }
+@inline(always)
 priv fn u8_to_u32(v: simd<u8, 32>) -> simd<u32, 8> { let b: [u8; 32] = std.simd.u8x32.to_array(v); std.simd.u32x8.load(b[0..32], 0) }
 @inline(always)
 priv fn u8_to_i16(v: simd<u8, 32>) -> simd<i16, 16> { let b: [u8; 32] = std.simd.u8x32.to_array(v); std.simd.i16x16.load(b[0..32], 0) }
@@ -128,7 +147,7 @@ priv fn none(v: simd<u8, 32>) -> bool { (v == std.simd.u8x32.splat(0)).all() }
 /// A bit for the ';' of the row and one for its end, if they are among these 32 bytes.
 @inline(always)
 priv fn ends(v: simd<u8, 32>) -> u32 { ((v == std.simd.u8x32.splat(';')) | (v == std.simd.u8x32.splat('\n'))).bitmask() }
-/// The first n bytes, n < 32.
+/// The first n bytes, n <= 32.
 @inline(always) @overflow(wrap)
 priv fn first(v: simd<u8, 32>, n: u32) -> simd<u8, 32> needs { std.Unsafe } { v & load(MASKS + (n ^ 31).to_u64()) }
 /// The first 16 bytes of four names, folded into eight each.
@@ -164,7 +183,10 @@ priv fn quads(a: u64, c: u64, b: u64, d: u64) -> simd<u32, 8> needs { std.Unsafe
 }
 /// Where the offset of lane i stands: 0 2 4 6 1 3 5 7.
 @inline(always)
-priv fn at(i: u64) -> u64 { (i & 1) * 16 + (i >> 1) * 4 }
+priv fn at(i: u64) -> u64 { (i & 1) * 4 + ((i >> 1) & 3) }
+/// The same address, but the compiler doesn't know what it is made of: else it computes every place in the region on its own. That it isn't null can be seen.
+@inline(always)
+priv fn plain(x: u64) -> u64 { (x.black_box() & 0x1fff_ffff_ffff) | 0x1000_0000_0000 }
 @inline(always) @overflow(wrap)
 priv fn region_of(id: u64) -> u64 { REGIONS + (id & 127) * REGION_SIZE }
 
@@ -173,8 +195,16 @@ priv struct Table {
     n: u32,
     nlong: u32,
     bits: u32,
+    factor: u32,
+    moved: bool,
+    wide: bool, // a name of 27 bytes is known, for which the quick loop can't be used
+    clashes: u32, // rounds with a name that wasn't where its hash says, since the last arrangement,
+    patience: u32, // and how many are put up with
+    wait: i32, // rounds to go without a surprise before the quick loop is tried again
+    waits: i32,
     p: [u32; 8],
     end: [u32; 8],
+    slots: [u32; 8], // the offsets of the slots of the lanes' names: as a field, so that each is read from a fixed place by an address in the instruction
 }
 @derive(Copy)
 priv struct Key { key: simd<u8, 32>, e: u32 } // e: the offset of the last byte of the row
@@ -193,14 +223,34 @@ priv fn elsewhere(words: [u64]) -> u32 {
     }
     h.to_u32()
 }
+/// What the hash of a name is made of,
+@inline(always) @overflow(wrap)
+priv fn folded(k: simd<u8, 32>) -> u32 {
+    let q: [u64; 4] = std.simd.u64x4.to_array(u8_to_u64(k))
+    let w: u64 = q[0] ^ q[1]
+    w.to_u32() ^ ((w >> 32).to_u32() << 5)
+}
+/// and its group, from the hash.
+@inline(always)
+priv fn group(x: u32) -> u64 { ((x ^ (x >> 15)) & (GROUPS - 1)).to_u64() }
+/// Accumulators without a row.
+@inline(always)
+priv fn clear(s: u64) needs { std.Unsafe } {
+    for i in 0..2 {
+        put64(s + 32 + i * 16, 0)
+        put32(s + 40 + i * 16, MAX32)
+        put32(s + 44 + i * 16, MAX32)
+    }
+}
 /// The offset of the slot of this key; a new key gets one.
 @inline(never) @overflow(wrap)
 priv fn find(mut t: Table, k: simd<u8, 32>) -> u32 needs { std.Unsafe, Sys } {
     let base: u64 = region_of(t.id)
     let q: [u64; 4] = std.simd.u64x4.to_array(u8_to_u64(k))
-    let w: u64 = q[0] ^ q[1]
     let mask: u32 = ((1u32 << t.bits) - 1) << 6
-    let h: u32 = (((w.to_u32() ^ ((w >> 32).to_u32() << 5)) * MUL) >> (26 - t.bits)) & mask
+    let x: u32 = folded(k) * t.factor
+    let h: u32 = (x >> (26 - t.bits)) & mask
+    if t.moved { h = h ^ word32(base + MOVES + group(x) * 4) }
     let tries: u32 = 1
     loop {
         let s: u64 = slot(base, h)
@@ -209,11 +259,8 @@ priv fn find(mut t: Table, k: simd<u8, 32>) -> u32 needs { std.Unsafe, Sys } {
         if none(key) {
             if t.n == MAX_NAMES { die("too many names") }
             store(s, k)
-            for i in 0..2 {
-                put64(s + 32 + i * 16, 0)
-                put32(s + 40 + i * 16, MAX32)
-                put32(s + 44 + i * 16, MAX32)
-            }
+            clear(s)
+            if byte(s + 31) == 0 && byte(s + 26) != 0 { t.wide = true }
             let i: u64 = t.n.to_u64()
             put32(base + USED + i * 4, h)
             let total: u64 = base + TOTALS + i * TOTAL_SIZE
@@ -228,32 +275,101 @@ priv fn find(mut t: Table, k: simd<u8, 32>) -> u32 needs { std.Unsafe, Sys } {
         tries += 1
     }
 }
+/// The factor that puts the fewest of the n old names in the slot of another.
 @inline(never) @overflow(wrap)
-priv fn grow(mut t: Table) needs { std.Unsafe, Sys } {
+priv fn best_factor(base: u64, n: u64, bits: u32) -> u32 needs { std.Unsafe } {
+    let best: u32 = MUL
+    let least: u32 = std.u32.MAX
+    let f: u32 = MUL
+    for _ in 0..100 {
+        let clashes: u32 = 0
+        for i in 0..(1u64 << bits.to_u64()) / 8 { put64(base + TAKEN + i * 8, 0) }
+        for i in 0..n {
+            let taken: u64 = base + TAKEN + ((folded(load(base + OLD + i * 64)) * f) >> (32 - bits)).to_u64()
+            clashes += byte(taken).to_u32()
+            put_byte(taken, 1)
+        }
+        if clashes < least {
+            least = clashes
+            best = f
+        }
+        if least == 0 { break }
+        f = (f * 0x915F_77F5) | 1
+    }
+    best
+}
+/// For each group of names, how far to move its slots so that no two names share one: first the large groups, while there is room.
+@inline(never) @overflow(wrap)
+priv fn best_moves(base: u64, n: u64, bits: u32) needs { std.Unsafe } {
+    let largest: u32 = 0
+    for g in 0..GROUPS.to_u64() + 2 { put32(base + START + g * 4, 0) }
+    for i in 0..(1u64 << bits.to_u64()) / 8 { put64(base + TAKEN + i * 8, 0) }
+    for i in 0..n {
+        let start: u64 = base + START + group(folded(load(base + OLD + i * 64)) * MUL) * 4 + 8
+        put32(start, word32(start) + 1)
+    }
+    for g in 2..GROUPS.to_u64() + 2 {
+        let start: u64 = base + START + g * 4
+        largest = std.num.max(largest, word32(start))
+        put32(start, word32(start) + word32(start - 4))
+    }
+    for i in 0..n {
+        let x: u32 = folded(load(base + OLD + i * 64)) * MUL
+        let next: u64 = base + START + group(x) * 4 + 4
+        put32(base + WHERE + word32(next).to_u64() * 4, x >> (32 - bits))
+        put32(next, word32(next) + 1)
+    }
+    let size: u32 = std.num.min(largest, 32)
+    while size > 0 {
+        for g in 0..GROUPS.to_u64() {
+            let from: u64 = word32(base + START + g * 4).to_u64()
+            let to: u64 = word32(base + START + g * 4 + 4).to_u64()
+            if std.num.min(to - from, 32) != size.to_u64() { continue }
+            let best: u32 = 0
+            let least: u32 = std.u32.MAX
+            let m: u32 = 0
+            for _ in 0..256 {
+                let clashes: u32 = 0
+                for i in from..to { clashes += byte(base + TAKEN + (word32(base + WHERE + i * 4) ^ m).to_u64()).to_u32() }
+                if clashes < least {
+                    least = clashes
+                    best = m
+                }
+                if least == 0 { break }
+                m = (m + 0x2F35) & ((1u32 << bits) - 1)
+            }
+            for i in from..to { put_byte(base + TAKEN + (word32(base + WHERE + i * 4) ^ best).to_u64(), 1) }
+            put32(base + MOVES + g * 4, best << 6)
+        }
+        size -= 1
+    }
+}
+/// Gives the names known by now places without clashes: a name that isn't where its hash says costs far more than another.
+@cold @overflow(wrap)
+priv fn arrange(mut t: Table) needs { std.Unsafe, Sys } {
+    flush(t) // `moved` changes the form of the sums, which are empty now
     let base: u64 = region_of(t.id)
     let n: u64 = t.n.to_u64()
     for i in 0..n {
         let s: u64 = slot(base, word32(base + USED + i * 4))
         store(base + OLD + i * 64, load(s))
-        store(base + OLD + i * 64 + 32, load(s + 32))
         store(s, std.simd.u8x32.splat(0))
-        store(s + 32, std.simd.u8x32.splat(0))
     }
-    t.bits = LARGE
+    for i in 0..n * 3 { put64(base + OLD_TOTALS + i * 8, word(base + TOTALS + i * 8)) }
+    t.bits = if n > MANY { LARGE } else { SMALL }
+    t.moved = n > FEW
+    t.factor = if t.moved { MUL } else { best_factor(base, n, t.bits) }
+    if t.moved { best_moves(base, n, t.bits) }
     t.n = 0
-    for i in 0..n {
-        let total: u64 = base + TOTALS + i * TOTAL_SIZE // find() sets it anew
-        let (a, b, c): (u64, u64, u64) = (word(total), word(total + 8), word(total + 16))
-        let h: u32 = find(mut t, load(base + OLD + i * 64))
-        store(slot(base, h) + 32, load(base + OLD + i * 64 + 32))
-        put64(total, a)
-        put64(total + 8, b)
-        put64(total + 16, c)
-    }
+    for i in 0..n { let _ = find(mut t, load(base + OLD + i * 64)) }
+    for i in 0..n * 3 { put64(base + TOTALS + i * 8, word(base + OLD_TOTALS + i * 8)) }
 }
+/// The second half of the entry is looked at only for a name that has one, which spares a cache miss: else an entry that is the same so far has ended, too.
 @inline(always)
-priv fn differs128(s: u64, v0: simd<u8, 32>, v1: simd<u8, 32>, v2: simd<u8, 32>, v3: simd<u8, 32>) -> simd<u8, 32> needs { std.Unsafe } {
-    (load(s) ^ v0) | (load(s + 32) ^ v1) | (load(s + 64) ^ v2) | (load(s + 96) ^ v3)
+priv fn differs128(base: u64, i: u64, n: u64, v0: simd<u8, 32>, v1: simd<u8, 32>, v2: simd<u8, 32>, v3: simd<u8, 32>) -> simd<u8, 32> needs { std.Unsafe } {
+    let s: u64 = base + LONG + i * LONG_SIZE
+    let rest: u64 = base + ((if n < 64 { NOTHING } else { LONG + 64 + i * LONG_SIZE }).to_u32().black_box() & 0xff_ffff).to_u64()
+    (load(s) ^ v0) | (load(s + 32) ^ v1) | (load(rest) ^ v2) | (load(rest + 32) ^ v3)
 }
 @cold
 priv fn elsewhere128(v0: simd<u8, 32>, v1: simd<u8, 32>, v2: simd<u8, 32>, v3: simd<u8, 32>) -> u32 {
@@ -281,18 +397,15 @@ priv fn find_long(mut t: Table, start: u32, n: u64, hash: u64) -> u64 needs { st
     let tries: u32 = 1
     loop {
         let s: u64 = base + LONG + i * LONG_SIZE
-        if none(differs128(s, v0, v1, v2, v3)) { return s }
-        if byte(s + 159) == 0 {
+        if none(differs128(base, i, n, v0, v1, v2, v3)) { return i }
+        if word(s) == 0 {
             t.nlong += 1
-            if t.nlong.to_u64() == LONGS { die("too many names") }
+            if t.nlong.to_u64() == LONGS / 2 { die("too many names") }
             store(s, v0)
             store(s + 32, v1)
             store(s + 64, v2)
             store(s + 96, v3)
-            put64(s + 128, hash)
-            put32(s + 136, i.to_u32())
-            put_byte(s + 159, 1)
-            return s
+            return i
         }
         i = (if tries == 8 { elsewhere128(v0, v1, v2, v3).to_u64() } else { i + 1 }) & (LONGS - 1)
         tries += 1
@@ -310,9 +423,10 @@ priv fn long_row(mut t: Table, base: u64, start: u32, r0: simd<u8, 32>) -> Key n
     let e: u64 = n + 3 + ((~word(p + n + 1) & 0x1010_1000).trailing_zeros() >> 3)
     let m: u64 = first128(n)
     let hash: u64 = (((((word(p) * K) ^ word(p + 8)) * K) ^ word(p + n - 8)) * K)
-    let s: u64 = base + LONG + (hash >> (64 - LONG_BITS)) * LONG_SIZE
-    if !none(differs128(s, r0 & load(m), r1 & load(m + 32), r2 & load(m + 64), r3 & load(m + 96))) { s = find_long(mut t, start, n, hash) }
-    Key { key: load(s + 128), e: e.to_u32() }
+    let i: u64 = hash >> (64 - LONG_BITS)
+    if !none(differs128(base, i, n, r0 & load(m), r1 & load(m + 32), r2 & load(m + 64), r3 & load(m + 96))) { i = find_long(mut t, start, n, hash) }
+    // the stand-in is made here and not kept in the entry, so that nothing has to wait for it
+    Key { key: u64_to_u8(std.simd.u64x4.from_array([hash, i, 0, 1u64 << 56])), e: e.to_u32() }
 }
 @inline(never) @overflow(wrap)
 priv fn key_at(mut t: Table, start: u32) -> Key needs { std.Unsafe, Sys } {
@@ -336,11 +450,13 @@ priv fn one_row(mut t: Table, start: u32) -> u32 needs { std.Unsafe, Sys } {
         v += (c.to_i32() - 48) * 100
         negative = byte(p - 5) == '-'
     }
-    v = BIAS + (if negative { -v } else { v })
+    if negative { v = -v }
+    let x: i32 = BIAS + v
+    let neg: i32 = if t.moved { -x } else { BIAS - v }
     let a: u64 = slot(base, h) + 32
-    put64(a, word(a) + (v.to_u64() | (1u64 << SUM_BITS)))
-    put32(a + 8, std.num.min(word32(a + 8).to_i32(), v).to_u32())
-    put32(a + 12, std.num.min(word32(a + 12).to_i32(), -v).to_u32())
+    put64(a, word(a) + (if t.moved { x.to_u64() | (1u64 << SUM_BITS) } else { (x.to_u64() << 32) | neg.to_u64() }))
+    put32(a + 8, std.num.min(word32(a + 8).to_i32(), x).to_u32())
+    put32(a + 12, std.num.min(word32(a + 12).to_i32(), neg).to_u32())
     start + row.e + 1
 }
 /// The start of the row that ends before p.
@@ -353,10 +469,28 @@ priv fn row_before(end: u64) -> u64 needs { std.Unsafe } {
         p -= 32
     }
 }
+/// The start of the row that is n rows after the one at p.
+@overflow(wrap)
+priv fn skip(base: u64, start: u32, rows: u32) -> u32 needs { std.Unsafe } {
+    let p: u32 = start
+    let n: u32 = rows
+    while n > 0 {
+        let m: u32 = (load(base + p.to_u64()) == std.simd.u8x32.splat('\n')).bitmask()
+        let here: u32 = m.popcount()
+        if here >= n {
+            for _ in 1..n { m = m & (m - 1) }
+            return p + m.trailing_zeros() + 1
+        }
+        n -= here
+        p += 32
+    }
+    p
+}
 /// Some name of the round is not where its hash says. The rows are `back` rows before p.
 @cold @overflow(wrap)
 priv fn lookup(mut t: Table, p: [u32], back: u32) needs { std.Unsafe, Sys } {
     let base: u64 = region_of(t.id)
+    t.clashes += 1
     let q: [u32; 8] = [0u32; 8]
     for i in 0..8 {
         let r: u64 = base + p[i].to_u64()
@@ -369,50 +503,58 @@ priv fn lookup(mut t: Table, p: [u32], back: u32) needs { std.Unsafe, Sys } {
         let r: simd<u8, 32> = load(base + q[i].to_u64())
         let m: u32 = ends(r)
         let key: simd<u8, 32> = first(r, m.trailing_zeros() & 31)
-        let bad: bool = m & (m - 1) == 0 || !none(key ^ load(slot_of(base, i)))
+        let bad: bool = m & (m - 1) == 0 || !none(key ^ load(slot_of(t, base, i)))
         todo = todo | ((if bad { 1u32 } else { 0u32 }) << i.to_u32())
     }
     while todo != 0 {
         let i: u64 = todo.trailing_zeros().to_u64()
         todo = todo & (todo - 1)
         let row: Key = key_at(mut t, q[i])
-        put32(base + at(i), find(mut t, row.key))
+        t.slots[at(i)] = find(mut t, row.key)
     }
 }
 
 /// Finds the ends of the name and of the row of a lane, keeps the name, goes to the next row.
 @inline(always) @overflow(wrap)
-priv fn split(mut t: Table, base: u64, fetch: bool, p: u64, rounds: i32, d: simd<u8, 32>, last: u64) -> Step needs { std.Unsafe, Sys } {
+priv fn split(mut t: Table, base: u64, p: u64, rounds: i32, d: simd<u8, 32>, last: u64) -> Step needs { std.Unsafe, Sys } {
     let at: u64 = base + p
-    if fetch { Sys.prefetch(std.ffi.Ptr.from_raw<u8>(at + AHEAD), 0i32, 3i32, 1i32) }
     let r: simd<u8, 32> = load(at)
     let m: u32 = (r == std.simd.u8x32.splat(';')).bitmask() // two masks: one for both would take a shuffle, which Blood makes two instructions of
     let m2: u32 = (r == std.simd.u8x32.splat('\n')).bitmask()
-    let row: Found = if Sys.expect((if m2 == 0 { 1i32 } else { 0i32 }), 0i32) != 0i32 {
+    let row: Found = if m2 == 0 {
         // otherwise the compiler puts off what the last lanes have begun, and does it here and in the main path
         put64(base + SPARE, std.simd.u64x4.to_array(u8_to_u64(d))[0])
         put64(base + SPARE + 8, last)
         let long: Key = long_row(mut t, base, p.to_u32().black_box(), r)
         Found { key: long.key, e: long.e, rounds: rounds - (long.e >> 5).to_i32() }
     } else {
-        Found { key: first(r, m.trailing_zeros()), e: m2.trailing_zeros(), rounds }
+        Found { key: r & load(MASKS + (m.trailing_zeros() ^ 31).to_u64()), e: m2.trailing_zeros(), rounds }
     }
     Step { key: row.key, p: (p.to_u32() + row.e + 1).to_u64(), rounds: row.rounds }
+}
+/// The same without the branch for a long row.
+@inline(always) @overflow(wrap)
+priv fn split_quickly(base: u64, p: u64, rounds: i32) -> Step needs { std.Unsafe } {
+    let at: u64 = base + p
+    let r: simd<u8, 32> = load(at)
+    let m: u32 = (r == std.simd.u8x32.splat(';')).bitmask()
+    let m2: u32 = (r == std.simd.u8x32.splat('\n')).bitmask()
+    Step { key: r & load(MASKS + (m.trailing_zeros() ^ 31).to_u64()), p: (p.to_u32() + m2.trailing_zeros().black_box() + 1).to_u64(), rounds } // black_box: else the compiler puts eight of them in a vector
 }
 @inline(always) @overflow(wrap)
 priv fn slot(base: u64, offset: u32) -> u64 { base + SLOTS + offset.to_u64() }
 /// The slot of lane i.
 @inline(always) @overflow(wrap)
-priv fn slot_of(base: u64, i: u64) -> u64 needs { std.Unsafe } { slot(base, word32(base + at(i))) }
+priv fn slot_of(t: Table, base: u64, i: u64) -> u64 { slot(base, t.slots[at(i)]) }
 /// The name of lane i against that of its slot.
 @inline(always)
-priv fn differs(base: u64, k: simd<u8, 32>, i: u64) -> simd<u8, 32> needs { std.Unsafe } { k ^ load(slot_of(base, i)) }
+priv fn differs(t: Table, base: u64, k: simd<u8, 32>, i: u64) -> simd<u8, 32> needs { std.Unsafe } { k ^ load(slot_of(t, base, i)) }
 /// To two accumulators at once. s has zeros where low has numbers, and low the highest ones where s has a sum: then one minimum does for both, and
 /// the compiler has no reason to do it in halves.
 @inline(always) @overflow(wrap)
-priv fn add2(base: u64, s: simd<u64, 4>, low: simd<i32, 8>, i: u64) needs { std.Unsafe } {
-    let a: u64 = slot_of(base, i) + 32
-    let b: u64 = slot_of(base, i + 1) + 48
+priv fn add2(t: Table, base: u64, s: simd<u64, 4>, low: simd<i32, 8>, i: u64) needs { std.Unsafe } {
+    let a: u64 = slot_of(t, base, i) + 32
+    let b: u64 = slot_of(t, base, i + 1) + 48
     let x: [u64; 2] = std.simd.u64x2.to_array(std.ffi.Ptr.read(std.ffi.Ptr.from_raw<simd<u64, 2>>(a)))
     let y: [u64; 2] = std.simd.u64x2.to_array(std.ffi.Ptr.read(std.ffi.Ptr.from_raw<simd<u64, 2>>(b)))
     let old: simd<u64, 4> = std.simd.u64x4.from_array([x[0], x[1], y[0], y[1]])
@@ -421,19 +563,33 @@ priv fn add2(base: u64, s: simd<u64, 4>, low: simd<i32, 8>, i: u64) needs { std.
     std.ffi.MutPtr.write(std.ffi.MutPtr.from_raw<simd<u64, 2>>(b), std.simd.u64x2.from_array([new[2], new[3]]))
 }
 @inline(always) @overflow(wrap)
-priv fn add(base: u64, v: simd<i32, 8>) needs { std.Unsafe } {
-    let x: [u32; 8] = std.simd.u32x8.to_array(i32_to_u32(v))
-    let n: [u32; 8] = std.simd.u32x8.to_array(i32_to_u32(std.simd.i32x8.splat(0) - v))
-    let one: u32 = 16 // 1 << (SUM_BITS - 32)
-    let s1: [u64; 4] = std.simd.u64x4.to_array(u32_to_u64(std.simd.u32x8.from_array([x[0], one, x[1], one, x[4], one, x[5], one])))
-    let s2: [u64; 4] = std.simd.u64x4.to_array(u32_to_u64(std.simd.u32x8.from_array([x[2], one, x[3], one, x[6], one, x[7], one])))
-    let m1: [u64; 4] = std.simd.u64x4.to_array(u32_to_u64(std.simd.u32x8.from_array([x[0], n[0], x[1], n[1], x[4], n[4], x[5], n[5]])))
-    let m2: [u64; 4] = std.simd.u64x4.to_array(u32_to_u64(std.simd.u32x8.from_array([x[2], n[2], x[3], n[3], x[6], n[6], x[7], n[7]])))
+priv fn add_pairs(t: Table, base: u64, s1: [u64; 4], s2: [u64; 4], m1: [u64; 4], m2: [u64; 4]) needs { std.Unsafe } {
     let most: u64 = 0x7fff_ffff_7fff_ffff
-    add2(base, std.simd.u64x4.from_array([s1[0], 0, s1[2], 0]), u64_to_i32(std.simd.u64x4.from_array([most, m1[0], most, m1[2]])), 0)
-    add2(base, std.simd.u64x4.from_array([s1[1], 0, s1[3], 0]), u64_to_i32(std.simd.u64x4.from_array([most, m1[1], most, m1[3]])), 2)
-    add2(base, std.simd.u64x4.from_array([s2[0], 0, s2[2], 0]), u64_to_i32(std.simd.u64x4.from_array([most, m2[0], most, m2[2]])), 4)
-    add2(base, std.simd.u64x4.from_array([s2[1], 0, s2[3], 0]), u64_to_i32(std.simd.u64x4.from_array([most, m2[1], most, m2[3]])), 6)
+    add2(t, base, std.simd.u64x4.from_array([s1[0], 0, s1[2], 0]), u64_to_i32(std.simd.u64x4.from_array([most, m1[0], most, m1[2]])), 0)
+    add2(t, base, std.simd.u64x4.from_array([s1[1], 0, s1[3], 0]), u64_to_i32(std.simd.u64x4.from_array([most, m1[1], most, m1[3]])), 2)
+    add2(t, base, std.simd.u64x4.from_array([s2[0], 0, s2[2], 0]), u64_to_i32(std.simd.u64x4.from_array([most, m2[0], most, m2[2]])), 4)
+    add2(t, base, std.simd.u64x4.from_array([s2[1], 0, s2[3], 0]), u64_to_i32(std.simd.u64x4.from_array([most, m2[1], most, m2[3]])), 6)
+}
+@inline(always) @overflow(wrap)
+priv fn add(t: Table, base: u64, v: simd<i32, 8>, moved: bool) needs { std.Unsafe } {
+    if !moved {
+        let x: [u32; 8] = std.simd.u32x8.to_array(i32_to_u32(v))
+        let n: [u32; 8] = std.simd.u32x8.to_array(i32_to_u32(std.simd.i32x8.splat(2 * BIAS) - v))
+        let s1: [u64; 4] = std.simd.u64x4.to_array(u32_to_u64(std.simd.u32x8.from_array([n[0], x[0], n[1], x[1], n[4], x[4], n[5], x[5]])))
+        let s2: [u64; 4] = std.simd.u64x4.to_array(u32_to_u64(std.simd.u32x8.from_array([n[2], x[2], n[3], x[3], n[6], x[6], n[7], x[7]])))
+        let m1: [u64; 4] = std.simd.u64x4.to_array(u32_to_u64(std.simd.u32x8.from_array([x[0], n[0], x[1], n[1], x[4], n[4], x[5], n[5]])))
+        let m2: [u64; 4] = std.simd.u64x4.to_array(u32_to_u64(std.simd.u32x8.from_array([x[2], n[2], x[3], n[3], x[6], n[6], x[7], n[7]])))
+        add_pairs(t, base, s1, s2, m1, m2)
+    } else {
+        let x: [u32; 8] = std.simd.u32x8.to_array(i32_to_u32(v))
+        let n: [u32; 8] = std.simd.u32x8.to_array(i32_to_u32(std.simd.i32x8.splat(0) - v))
+        let one: u32 = 16 // 1 << (SUM_BITS - 32)
+        let s1: [u64; 4] = std.simd.u64x4.to_array(u32_to_u64(std.simd.u32x8.from_array([x[0], one, x[1], one, x[4], one, x[5], one])))
+        let s2: [u64; 4] = std.simd.u64x4.to_array(u32_to_u64(std.simd.u32x8.from_array([x[2], one, x[3], one, x[6], one, x[7], one])))
+        let m1: [u64; 4] = std.simd.u64x4.to_array(u32_to_u64(std.simd.u32x8.from_array([x[0], n[0], x[1], n[1], x[4], n[4], x[5], n[5]])))
+        let m2: [u64; 4] = std.simd.u64x4.to_array(u32_to_u64(std.simd.u32x8.from_array([x[2], n[2], x[3], n[3], x[6], n[6], x[7], n[7]])))
+        add_pairs(t, base, s1, s2, m1, m2)
+    }
 }
 /// The temperatures + BIAS, from the eight bytes before the end of the row: lo = .. .. .. c0, hi = c1 c2 '.' c4.
 /// c1 is a digit, or '-' (then c0 is ';'), or ';' (then c0 belongs to the name).
@@ -454,21 +610,30 @@ priv fn numbers(lo: simd<u32, 8>, hi: simd<u32, 8>) -> simd<i32, 8> {
     let weights: simd<i16, 16> = u32_to_i16(std.simd.u32x8.select(c0 == std.simd.u32x8.splat('-'), std.simd.u32x8.splat(0xffff_fff6), std.simd.u32x8.splat(65546)))
     (std.simd.i16x16.madd(pairs, weights) + std.simd.i32x8.splat(BIAS * 256 + 128)) >> std.simd.i32x8.splat(8)
 }
-/// Rounds of eight rows, one per lane; every lane has at least 32 * rounds bytes left.
+/// Adds the move of lane i's group to its slot. i: its place in the vectors.
 @inline(always) @overflow(wrap)
-priv fn rounds_of_eight(mut t: Table, fetch: bool, start: i32) needs { std.Unsafe, Sys } {
-    let base: u64 = region_of(t.id)
+priv fn move_slot(mut t: Table, base: u64, i: u64) needs { std.Unsafe } {
+    let by: u32 = word32(base + MOVES + word32(base + IN_GROUPS + i * 4).to_u64() * 4)
+    t.slots[i] = t.slots[i] ^ by
+}
+/// Rounds of eight rows, one per lane; every lane has at least ROW * rounds bytes left. The quick loop returns how many are left.
+/// quick: without a branch for long rows. With a name of up to 26 bytes the end of the row is among the first 33, so if it isn't among the 32 it is
+/// the next. A longer name leads anywhere, but is in no slot while `wide` isn't set; on a name that isn't in its slot the quick loop ends.
+@inline(always) @overflow(wrap)
+priv fn rounds_of_eight(mut t: Table, fetch: bool, moved: bool, quick: bool, start: i32) -> i32 needs { std.Unsafe, Sys } {
+    let base: u64 = plain(region_of(t.id))
+    let factor: simd<u32, 8> = std.simd.u32x8.splat(t.factor)
     let shift: simd<u32, 8> = std.simd.u32x8.splat(26 - t.bits)
     let mask: simd<u32, 8> = std.simd.u32x8.splat(((1u32 << t.bits) - 1) << 6)
     let zero: simd<u8, 32> = std.simd.u8x32.splat(0)
-    let s0: Step = split(mut t, base, fetch, t.p[0].to_u64(), start, zero, 0)
-    let s1: Step = split(mut t, base, fetch, t.p[1].to_u64(), s0.rounds, zero, 0)
-    let s2: Step = split(mut t, base, fetch, t.p[2].to_u64(), s1.rounds, zero, 0)
-    let s3: Step = split(mut t, base, fetch, t.p[3].to_u64(), s2.rounds, zero, 0)
-    let s4: Step = split(mut t, base, fetch, t.p[4].to_u64(), s3.rounds, zero, 0)
-    let s5: Step = split(mut t, base, fetch, t.p[5].to_u64(), s4.rounds, zero, 0)
-    let s6: Step = split(mut t, base, fetch, t.p[6].to_u64(), s5.rounds, zero, 0)
-    let s7: Step = split(mut t, base, fetch, t.p[7].to_u64(), s6.rounds, zero, 0)
+    let s0: Step = if quick { split_quickly(base, t.p[0].to_u64(), start) } else { split(mut t, base, t.p[0].to_u64(), start, zero, 0) }
+    let s1: Step = if quick { split_quickly(base, t.p[1].to_u64(), s0.rounds) } else { split(mut t, base, t.p[1].to_u64(), s0.rounds, zero, 0) }
+    let s2: Step = if quick { split_quickly(base, t.p[2].to_u64(), s1.rounds) } else { split(mut t, base, t.p[2].to_u64(), s1.rounds, zero, 0) }
+    let s3: Step = if quick { split_quickly(base, t.p[3].to_u64(), s2.rounds) } else { split(mut t, base, t.p[3].to_u64(), s2.rounds, zero, 0) }
+    let s4: Step = if quick { split_quickly(base, t.p[4].to_u64(), s3.rounds) } else { split(mut t, base, t.p[4].to_u64(), s3.rounds, zero, 0) }
+    let s5: Step = if quick { split_quickly(base, t.p[5].to_u64(), s4.rounds) } else { split(mut t, base, t.p[5].to_u64(), s4.rounds, zero, 0) }
+    let s6: Step = if quick { split_quickly(base, t.p[6].to_u64(), s5.rounds) } else { split(mut t, base, t.p[6].to_u64(), s5.rounds, zero, 0) }
+    let s7: Step = if quick { split_quickly(base, t.p[7].to_u64(), s6.rounds) } else { split(mut t, base, t.p[7].to_u64(), s6.rounds, zero, 0) }
     let rounds: i32 = s7.rounds
     // a second use as 64 bits: else it keeps 32 of them, and widens them in every round
     put64(base + SPARE + 64, s0.p)
@@ -485,8 +650,21 @@ priv fn rounds_of_eight(mut t: Table, fetch: bool, start: i32) needs { std.Unsaf
         // the hash of the names, as the offsets of their slots
         let n0: simd<u32, 8> = u64_to_u32(fold(s0.key, s2.key, s1.key, s3.key))
         let n1: simd<u32, 8> = u64_to_u32(fold(s4.key, s6.key, s5.key, s7.key))
-        let h: simd<u32, 8> = lower(n0, n1) ^ (upper(n0, n1) << std.simd.u32x8.splat(5))
-        std.ffi.MutPtr.write(std.ffi.MutPtr.from_raw<simd<u32, 8>>(base), ((h * std.simd.u32x8.splat(MUL)) >> shift) & mask)
+        let h: simd<u32, 8> = (lower(n0, n1) ^ (upper(n0, n1) << std.simd.u32x8.splat(5))) * factor
+        t.slots = std.simd.u32x8.to_array((h >> shift) & mask)
+        if moved {
+            let g: simd<u32, 8> = (h ^ (h >> std.simd.u32x8.splat(15))) & std.simd.u32x8.splat(GROUPS - 1) // as in group()
+            std.ffi.MutPtr.write(std.ffi.MutPtr.from_raw<simd<u32, 8>>(base + IN_GROUPS), g)
+            rounds = rounds.black_box() // see below
+            move_slot(mut t, base, 0)
+            move_slot(mut t, base, 1)
+            move_slot(mut t, base, 2)
+            move_slot(mut t, base, 3)
+            move_slot(mut t, base, 4)
+            move_slot(mut t, base, 5)
+            move_slot(mut t, base, 6)
+            move_slot(mut t, base, 7)
+        }
 
         let a: simd<u32, 8> = quads(base + s0.p, base + s2.p, base + s1.p, base + s3.p)
         let b: simd<u32, 8> = quads(base + s4.p, base + s6.p, base + s5.p, base + s7.p)
@@ -496,39 +674,99 @@ priv fn rounds_of_eight(mut t: Table, fetch: bool, start: i32) needs { std.Unsaf
         if Sys.expect((if rounds <= 0 { 1i32 } else { 0i32 }), 0i32) != 0i32 { break }
         // may change any memory, as far as the compiler knows: so it reads the offsets back from there, and does not take them out of the vector
         rounds = rounds.black_box()
-        d = differs(base, s0.key, 0)
-        s0 = split(mut t, base, fetch, s0.p, rounds, d, s7.p)
-        d = d | differs(base, s1.key, 1)
-        s1 = split(mut t, base, fetch, s1.p, s0.rounds, d, s0.p)
-        d = d | differs(base, s2.key, 2)
-        s2 = split(mut t, base, fetch, s2.p, s1.rounds, d, s1.p)
-        d = d | differs(base, s3.key, 3)
-        s3 = split(mut t, base, fetch, s3.p, s2.rounds, d, s2.p)
-        d = d | differs(base, s4.key, 4)
-        s4 = split(mut t, base, fetch, s4.p, s3.rounds, d, s3.p)
-        d = d | differs(base, s5.key, 5)
-        s5 = split(mut t, base, fetch, s5.p, s4.rounds, d, s4.p)
-        d = d | differs(base, s6.key, 6)
-        s6 = split(mut t, base, fetch, s6.p, s5.rounds, d, s5.p)
-        d = d | differs(base, s7.key, 7)
-        s7 = split(mut t, base, fetch, s7.p, s6.rounds, d, s6.p)
+        d = differs(t, base, s0.key, 0)
+        if fetch { Sys.prefetch(std.ffi.Ptr.from_raw<u8>(base + s0.p + AHEAD), 0i32, 3i32, 1i32) }
+        s0 = if quick { split_quickly(base, s0.p, rounds) } else { split(mut t, base, s0.p, rounds, d, s7.p) }
+        d = d | differs(t, base, s1.key, 1)
+        if fetch { Sys.prefetch(std.ffi.Ptr.from_raw<u8>(base + s1.p + AHEAD), 0i32, 3i32, 1i32) }
+        s1 = if quick { split_quickly(base, s1.p, s0.rounds) } else { split(mut t, base, s1.p, s0.rounds, d, s0.p) }
+        d = d | differs(t, base, s2.key, 2)
+        if fetch { Sys.prefetch(std.ffi.Ptr.from_raw<u8>(base + s2.p + AHEAD), 0i32, 3i32, 1i32) }
+        s2 = if quick { split_quickly(base, s2.p, s1.rounds) } else { split(mut t, base, s2.p, s1.rounds, d, s1.p) }
+        d = d | differs(t, base, s3.key, 3)
+        if fetch { Sys.prefetch(std.ffi.Ptr.from_raw<u8>(base + s3.p + AHEAD), 0i32, 3i32, 1i32) }
+        s3 = if quick { split_quickly(base, s3.p, s2.rounds) } else { split(mut t, base, s3.p, s2.rounds, d, s2.p) }
+        d = d | differs(t, base, s4.key, 4)
+        if fetch { Sys.prefetch(std.ffi.Ptr.from_raw<u8>(base + s4.p + AHEAD), 0i32, 3i32, 1i32) }
+        s4 = if quick { split_quickly(base, s4.p, s3.rounds) } else { split(mut t, base, s4.p, s3.rounds, d, s3.p) }
+        d = d | differs(t, base, s5.key, 5)
+        if fetch { Sys.prefetch(std.ffi.Ptr.from_raw<u8>(base + s5.p + AHEAD), 0i32, 3i32, 1i32) }
+        s5 = if quick { split_quickly(base, s5.p, s4.rounds) } else { split(mut t, base, s5.p, s4.rounds, d, s4.p) }
+        d = d | differs(t, base, s6.key, 6)
+        if fetch { Sys.prefetch(std.ffi.Ptr.from_raw<u8>(base + s6.p + AHEAD), 0i32, 3i32, 1i32) }
+        s6 = if quick { split_quickly(base, s6.p, s5.rounds) } else { split(mut t, base, s6.p, s5.rounds, d, s5.p) }
+        d = d | differs(t, base, s7.key, 7)
+        if fetch { Sys.prefetch(std.ffi.Ptr.from_raw<u8>(base + s7.p + AHEAD), 0i32, 3i32, 1i32) }
+        s7 = if quick { split_quickly(base, s7.p, s6.rounds) } else { split(mut t, base, s7.p, s6.rounds, d, s6.p) }
         rounds = s7.rounds.black_box() // the same for add
         if !none(d) {
+            if quick {
+                // the same trick: what the next rows have begun is done before the way out
+                store(base + SPARE, s0.key)
+                store(base + SPARE + 32, s1.key)
+                store(base + SPARE + 64, s2.key)
+                store(base + SPARE + 96, s3.key)
+                store(base + SPARE + 128, s4.key)
+                store(base + SPARE + 160, s5.key)
+                store(base + SPARE + 192, s6.key)
+                store(base + SPARE + 224, s7.key)
+                put64(base + SPARE + 256, s0.p)
+                put64(base + SPARE + 264, s1.p)
+                put64(base + SPARE + 272, s2.p)
+                put64(base + SPARE + 280, s3.p)
+                put64(base + SPARE + 288, s4.p)
+                put64(base + SPARE + 296, s5.p)
+                put64(base + SPARE + 304, s6.p)
+                put64(base + SPARE + 312, s7.p)
+                return rounds + 1
+            }
             let q: [u32; 8] = [s0.p.to_u32(), s1.p.to_u32(), s2.p.to_u32(), s3.p.to_u32(), s4.p.to_u32(), s5.p.to_u32(), s6.p.to_u32(), s7.p.to_u32()]
             lookup(mut t, q[0..8], 2)
         }
-        add(base, x)
+        add(t, base, x, moved)
     }
-    d = differs(base, s0.key, 0) | differs(base, s1.key, 1) | differs(base, s2.key, 2) | differs(base, s3.key, 3) | differs(base, s4.key, 4) | differs(base, s5.key, 5) | differs(base, s6.key, 6) | differs(base, s7.key, 7)
+    d = differs(t, base, s0.key, 0) | differs(t, base, s1.key, 1) | differs(t, base, s2.key, 2) | differs(t, base, s3.key, 3) | differs(t, base, s4.key, 4) | differs(t, base, s5.key, 5) | differs(t, base, s6.key, 6) | differs(t, base, s7.key, 7)
+    if quick && !none(d) { return 1 }
     let q: [u32; 8] = [s0.p.to_u32(), s1.p.to_u32(), s2.p.to_u32(), s3.p.to_u32(), s4.p.to_u32(), s5.p.to_u32(), s6.p.to_u32(), s7.p.to_u32()]
     t.p = q
     if !none(d) { lookup(mut t, q[0..8], 1) }
-    add(base, x)
+    add(t, base, x, moved)
+    0
 }
 @inline(never)
-priv fn run(mut t: Table, rounds: i32) needs { std.Unsafe, Sys } { rounds_of_eight(mut t, false, rounds) }
+priv fn run(mut t: Table, rounds: i32) needs { std.Unsafe, Sys } { let _ = rounds_of_eight(mut t, false, false, false, rounds) }
 @inline(never)
-priv fn run_fetching(mut t: Table, rounds: i32) needs { std.Unsafe, Sys } { rounds_of_eight(mut t, true, rounds) }
+priv fn run_fetching(mut t: Table, rounds: i32) needs { std.Unsafe, Sys } { let _ = rounds_of_eight(mut t, true, false, false, rounds) }
+@inline(never)
+priv fn run_moved(mut t: Table, rounds: i32) needs { std.Unsafe, Sys } { let _ = rounds_of_eight(mut t, false, true, false, rounds) }
+@inline(never)
+priv fn run_moved_fetching(mut t: Table, rounds: i32) needs { std.Unsafe, Sys } { let _ = rounds_of_eight(mut t, true, true, false, rounds) }
+@inline(never)
+priv fn quick(mut t: Table, rounds: i32) -> i32 needs { std.Unsafe, Sys } { rounds_of_eight(mut t, false, false, true, rounds) }
+@inline(never)
+priv fn quick_fetching(mut t: Table, rounds: i32) -> i32 needs { std.Unsafe, Sys } { rounds_of_eight(mut t, true, false, true, rounds) }
+/// As many rounds as the lanes have bytes for, in the loop that suits.
+@overflow(wrap)
+priv fn some_rounds(mut t: Table, fetch: bool, least: u32) needs { std.Unsafe, Sys } {
+    if t.wait <= 0 && !t.wide && !t.moved {
+        let rounds: i32 = std.num.min(least / ROW, QUICK_ROUNDS).to_i32()
+        let left: i32 = if fetch { quick_fetching(mut t, rounds) } else { quick(mut t, rounds) }
+        if left > 0 { // those are for the other loop
+            for i in 0..8 { t.p[i] = skip(region_of(t.id), t.p[i], (rounds - left).to_u32()) }
+            t.waits = std.num.min(t.waits, 0x3fff_ffff) * 2
+            t.wait = t.waits
+        }
+        return
+    }
+    let rounds: i32 = (least / 32).to_i32()
+    let clashes: u32 = t.clashes
+    if t.moved {
+        if fetch { run_moved_fetching(mut t, rounds) } else { run_moved(mut t, rounds) }
+    } else {
+        if fetch { run_fetching(mut t, rounds) } else { run(mut t, rounds) }
+    }
+    t.wait = if t.clashes == clashes { std.num.max(t.wait - rounds, 0) } else { t.waits }
+}
 
 /// The first row that starts at p or later, or `to`: the last row may lack its '\n'.
 @overflow(wrap)
@@ -552,8 +790,8 @@ priv fn scan(mut t: Table, fetch: bool, from: u32, to: u32) needs { std.Unsafe, 
     }
     while more {
         for i in 0..8 {
-            // no round takes more than 32 bytes of a lane, except for long rows, which it counts. A lane can be past its end by then.
-            while more && t.p[i] + 32 > t.end[i] {
+            // no round takes more than ROW bytes of a lane, except for long rows, which it counts. A lane can be past its end by then.
+            while more && t.p[i] + ROW > t.end[i] {
                 while t.p[i] < t.end[i] { t.p[i] = one_row(mut t, t.p[i]) }
                 if next < to {
                     t.p[i] = row_after(base, next, to)
@@ -582,30 +820,41 @@ priv fn scan(mut t: Table, fetch: bool, from: u32, to: u32) needs { std.Unsafe, 
         if more {
             let least: u32 = std.u32.MAX
             for i in 0..8 { least = std.num.min(least, t.end[i] - t.p[i]) }
-            if fetch { run_fetching(mut t, (least / 32).to_i32()) } else { run(mut t, (least / 32).to_i32()) }
-            if t.bits == SMALL && t.n > MANY { grow(mut t) }
+            some_rounds(mut t, fetch, least)
+            if t.clashes > t.patience {
+                arrange(mut t)
+                t.clashes = 0
+                t.patience = t.patience * 2
+            }
         }
     }
     for i in 0..8 {
         while t.p[i] < t.end[i] { t.p[i] = one_row(mut t, t.p[i]) }
     }
 }
-/// Moves the sums to the totals, before a sum can run over.
+/// Moves the sums to the totals, before one can run over. With n rows and x the sum of their t + 1000, a sum is x * 2^32 + 2000 * n - x:
+/// divided by 2^32 - 1 that gives x, and 2000 * n as the rest, as long as both are smaller, for 2.1 million rows. That form takes fewer instructions,
+/// but with many names it costs more to come by here so often: a `moved` table has the count above the sum, good for a hundred million rows.
 @overflow(wrap)
 priv fn flush(t: Table) needs { std.Unsafe } {
     let base: u64 = region_of(t.id)
+    let one: u64 = 0xffff_ffff
+    let top: i32 = if t.moved { -BIAS } else { BIAS }
     for i in 0..t.n.to_u64() {
         let total: u64 = base + TOTALS + i * TOTAL_SIZE
+        let s: u64 = slot(base, word32(base + USED + i * 4))
         for j in 0..2 {
-            let a: u64 = slot(base, word32(base + USED + i * 4)) + 32 + j * 16
-            let n: u64 = word(a) >> SUM_BITS
-            if n == 0 { continue }
+            let a: u64 = s + 32 + j * 16
+            let sum: u64 = word(a)
+            if sum == 0 { continue }
+            let x: u64 = if t.moved { sum & ((1u64 << SUM_BITS) - 1) } else { sum / one }
+            let n: u64 = if t.moved { sum >> SUM_BITS } else { (sum % one) / (2 * BIAS).to_u64() }
             put64(total, word(total) + n)
-            put64(total + 8, word(total + 8) + (word(a) & ((1u64 << SUM_BITS) - 1)) - n * BIAS.to_u64())
+            put64(total + 8, word(total + 8) + x - n * BIAS.to_u64())
             put32(total + 16, std.num.min(word32(total + 16).to_i32(), word32(a + 8).to_i32() - BIAS).to_u32())
-            put32(total + 20, std.num.max(word32(total + 20).to_i32(), -word32(a + 12).to_i32() - BIAS).to_u32())
-            put64(a, 0)
+            put32(total + 20, std.num.max(word32(total + 20).to_i32(), top - word32(a + 12).to_i32()).to_u32())
         }
+        clear(s)
     }
 }
 
@@ -615,7 +864,7 @@ priv struct Input { fd: i32, size: u64, huge_pages: bool }
 /// Takes units of the file until none is left.
 @overflow(wrap)
 priv fn work(id: u64, input: Input, next_unit: std.sync.Atomic<u64>) -> Table needs { std.Unsafe, Sys } {
-    let t: Table = Table { id, n: 0, nlong: 0, bits: SMALL, p: [0u32; 8], end: [0u32; 8] }
+    let t: Table = Table { id, n: 0, nlong: 0, bits: SMALL, factor: MUL, moved: false, wide: false, clashes: 0, patience: PATIENCE, wait: CALM, waits: CALM, p: [0u32; 8], end: [0u32; 8], slots: [0u32; 8] }
     let base: u64 = region_of(id)
     reserve(base, TOTALS)
     let _ = Sys.madvise(base, TOTALS, 14i32)
@@ -643,7 +892,7 @@ priv fn work(id: u64, input: Input, next_unit: std.sync.Atomic<u64>) -> Table ne
             tried += 1
         }
         done += UNIT
-        if done >= 134217728 {
+        if done >= (if t.moved { FLUSH_MOVED } else { FLUSH }) {
             flush(t)
             done = 0
         }
@@ -721,7 +970,14 @@ priv fn put_tenths(mut out: std.bytes.Bytes, v: i64) {
     out.push_byte('.')
     out.push_byte('0' + (u % 10).to_u8())
 }
-priv fn result(tables: Vec<Table>) -> std.bytes.Bytes needs { std.Unsafe } {
+/// The names of the threads joined, through a table of their hashes, and then sorted: each name only once.
+@overflow(wrap)
+priv fn result(tables: Vec<Table>) -> std.bytes.Bytes needs { std.Unsafe, Sys } {
+    let most: u64 = 1024
+    for t in tables { most += t.n.to_u64() }
+    let places: u64 = 1024 // in each the number of a row, plus one
+    while places < 2 * most { places = places * 2 }
+    reserve(PLACES, places * 4)
     let names: Vec<u8> = Vec.with_capacity(1048576)
     let rows: Vec<Row> = []
     for t in tables {
@@ -731,25 +987,36 @@ priv fn result(tables: Vec<Table>) -> std.bytes.Bytes needs { std.Unsafe } {
             let from: u64 = if byte(s + 31) != 0 { base + LONG + word32(s + 8).to_u64() * LONG_SIZE } else { s }
             let start: u64 = names.len()
             while byte(from + names.len() - start) != 0 { names.push(byte(from + names.len() - start)) }
+            let len: u64 = names.len() - start
+            let h: u32 = len.to_u32()
+            for j in 0..len { h = (h ^ names[start + j].to_u32()) * MUL }
+            let place: u64 = (h ^ (h >> 15)).to_u64() & (places - 1)
+            while word32(PLACES + place * 4) != 0 {
+                let o: Row = rows[word32(PLACES + place * 4).to_u64() - 1]
+                if o.len == len && names.view_of()[o.name..o.name + len] == names.view_of()[start..start + len] { break }
+                place = (place + 1) & (places - 1)
+            }
             let total: u64 = base + TOTALS + i * TOTAL_SIZE
-            rows.push(Row { name: start, len: names.len() - start, n: word(total), sum: word(total + 8).to_i64(), min: word32(total + 16).to_i32(), max: word32(total + 20).to_i32() })
+            let r: Row = Row { name: start, len, n: word(total), sum: word(total + 8).to_i64(), min: word32(total + 16).to_i32(), max: word32(total + 20).to_i32() }
+            if word32(PLACES + place * 4) == 0 {
+                rows.push(r)
+                put32(PLACES + place * 4, rows.len().to_u32())
+            } else {
+                let at: u64 = word32(PLACES + place * 4).to_u64() - 1
+                let o: Row = rows[at]
+                rows[at] = Row { n: r.n + o.n, sum: r.sum + o.sum, min: std.num.min(r.min, o.min), max: std.num.max(r.max, o.max), ..o }
+                names.truncate(start)
+            }
         }
     }
     let all: [u8] = names.view_of()
     rows.sort_by { (a: Row, b: Row) -> Ordering => java_order(all[a.name..a.name + a.len], all[b.name..b.name + b.len]) }
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(rows.len() * 40 + 16)
     out.push_byte('{')
-    let i: u64 = 0
-    while i < rows.len() {
+    for i in 0..rows.len() {
         let r: Row = rows[i]
         let name: [u8] = all[r.name..r.name + r.len]
         if i > 0 { out.push_bytes(b", ") }
-        i += 1
-        while i < rows.len() && java_order(name, all[rows[i].name..rows[i].name + rows[i].len]) is .Equal {
-            let o: Row = rows[i]
-            r = Row { n: r.n + o.n, sum: r.sum + o.sum, min: std.num.min(r.min, o.min), max: std.num.max(r.max, o.max), ..r }
-            i += 1
-        }
         out.push_bytes(name)
         out.push_byte('=')
         put_tenths(mut out, r.min.to_i64())
@@ -776,6 +1043,7 @@ pub fn main() -> u8 {
         let input: Input = Input { fd: file, size: st.words[6].to_u64(), huge_pages: st.words[7].to_u64() >= HUGE }
         reserve(MASKS, 4096)
         for i in 0..31 { put_byte(MASKS + i, 0xff) }
+        for i in 63..95 { put_byte(MASKS + i, 0xff) } // for a row without an end in sight
         for i in 0..127 { put_byte(MASKS128 + i, 0xff) }
         // as many threads as processors this process may use: evaluate.sh runs under numactl --physcpubind=0-7
         let threads: u64 = std.num.clamp(std.tasks.Tasks.width(), 1, MAX_THREADS)
