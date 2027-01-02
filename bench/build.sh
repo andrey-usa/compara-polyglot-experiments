@@ -24,6 +24,12 @@ one() { # `set -e` has no effect inside a && or || list, so the status is read a
 ROOT=$PWD
 rows_c() { "$CLANG" -O3 -march=native -fno-pie -no-pie "$ROOT/c/rows.c" -o "$BIN/rows-c" -lpthread; }
 rows_c_before() { "$CLANG" -O3 -march=native -fno-pie -no-pie "$ROOT/bench/rows_before.c" -o "$BIN/rows-c-before" -lpthread; }
+# the versions of an earlier commit, by the functions below
+before() { # name, function, its arguments
+  local name=$1 f=$2 out=$BIN; shift 2
+  ROOT="$SRC/before" BIN="$SRC/before-bin/$name"; mkdir -p "$BIN"; "$f" "$@"
+  cp "$BIN"/* "$out/$name"
+}
 # the same source, with a profile of its own from 2 M rows
 rows_c_pgo() {
   local d="$SRC/pgo" f="-O3 -march=native -fno-pie -no-pie -Wno-everything"; mkdir -p "$d"
@@ -35,11 +41,14 @@ rows_c_pgo() {
 }
 rows_cpp() { "${CLANG/clang/clang++}" -std=c++20 -O3 -march=native -fno-pie -no-pie -static-libstdc++ -static-libgcc "$ROOT/cpp/rows.cpp" -o "$BIN/rows-cpp" -lpthread; }
 rows_cpp_gcc() { g++ -std=c++20 -O3 -march=native -ffp-contract=off -fno-pie -no-pie -static-libstdc++ -static-libgcc "$ROOT/cpp/rows.cpp" -o "$BIN/rows-cpp-gcc" -lpthread; }
-zig() {
+zig_tc() {
+  [ ! -x "$SRC/zig-tc/zig" ] || return 0
   curl -fsSL --retry 3 -o "$SRC/zig.tar.xz" https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz
   echo "3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a  $SRC/zig.tar.xz" | sha256sum -c
   mkdir -p "$SRC/zig-tc" && tar -xJf "$SRC/zig.tar.xz" -C "$SRC/zig-tc" --strip-components=1
-  "$SRC/zig-tc/zig" build-exe -O ReleaseFast -mcpu=native -fllvm -fstrip "$ROOT/zig/rows.zig" -femit-bin="$BIN/rows-zig"
+}
+zig() { # name, mode
+  zig_tc; "$SRC/zig-tc/zig" build-exe -O "$2" -mcpu=native -fllvm -fstrip "$ROOT/zig/rows.zig" -femit-bin="$BIN/$1"
 }
 # Odin has no release for this commit; so its compiler is built first
 odin() {
@@ -48,7 +57,11 @@ odin() {
   for v in 20 21 22 19; do $sudo apt-get install -y -qq --no-install-recommends llvm-$v-dev clang-$v && break; done
   get odin-lang/Odin 74db646d3732928a0c15389a53e55ae153494d79 odin-tc
   LLVM_CONFIG=llvm-config-$v CXX=clang++-$v ./build_odin.sh debug  # its own speed does not matter
-  ./odin build "$ROOT/odin/rows.odin" -file -out:"$BIN/rows-odin" -o:speed -microarch:native -no-bounds-check -disable-assert -reloc-mode:static -extra-linker-flags:-no-pie
+  rows_odin rows-odin -no-bounds-check -disable-assert
+}
+rows_odin() { # name, flags
+  local n=$1; shift
+  "$SRC/odin-tc/odin" build "$ROOT/odin/rows.odin" -file -out:"$BIN/$n" -o:speed -microarch:native "$@" -reloc-mode:static -extra-linker-flags:-no-pie
 }
 # our own program needs a newer Blood than the official one, and goes after Odin, for the Clang 20 that is installed there: with 18 it is 4 % slower
 rows_blood() {
@@ -84,8 +97,6 @@ edit() { # an edit that changes nothing is an error
 }
 # the Clang that Blood is fastest with; Odin's build brings it too
 clang20() { command -v clang-20 || { sudo apt-get update -qq; sudo apt-get install -y -qq --no-install-recommends clang-20; }; }
-# the same with masks that cross the end of a cache line
-rows_blood_before() { get andrey-usa/compara-polyglot-experiments 2acf279f3477b4cd3596e55151238cc486856093 blood-before; blood28 "$SRC/blood-before/blood" rows-blood-before; }
 beowolx() { get beowolx/fast_1brc 181fef60ea09286270b178561764839b520e2e9c beowolx; cargo +stable build --release --locked; cp target/release/fast_1brc "$BIN/beowolx"; }
 bsayed() { get bsayed/1brc 832d13a9c09ed8abc4adc313630f22ad71f6db6f bsayed; cargo +stable build --release --locked; cp target/release/onebrc "$BIN/bsayed"; }
 superioone() { get SuperioOne/1brc 4789d7857e9867ce37dd2ab1a44eb7072e64b946 superioone; cargo +stable build --release --locked; cp target/release/challenge_1brc "$BIN/superioone"; }
@@ -145,11 +156,12 @@ tah_blood_native() {
   mkdir -p "$SRC/tah-b28" && cp "$TAH"/blood/*.blood "$SRC/tah-b28/" && cd "$SRC/tah-b28"
   BLOOD_CPU=native "$SRC/blood28-tc/blood" build bloodline.main --release -o "$BIN/tah-blood-native"
 }
+( get andrey-usa/compara-polyglot-experiments 5b92269403faa2a0433ebfb740c0d2f6378da5f6 before ) || echo "FAILED to fetch the earlier versions"
 # always fetched: the last test of the workflow uses its generator
 ( get TaH00R/1brc-blood 01d94efd2cecad802a9ca444dcbf0107c07fb9f7 tah ) || echo "FAILED to fetch tah"
 
 "$CLANG" --version | head -1; rustc --version
-( one rows-c rows_c; one rows-c-before rows_c_before; one rows-c-pgo rows_c_pgo; one rows-cpp rows_cpp; one rows-cpp-gcc rows_cpp_gcc; one rows-rust rows_rust; one rows-rust-safe rows_rust_safe rows-rust-safe native; one rows-rust-safe-v3 rows_rust_safe rows-rust-safe-v3 x86-64-v3
+( one rows-c rows_c; one rows-c-before rows_c_before; one rows-c-pgo rows_c_pgo; one rows-cpp rows_cpp; one rows-cpp-gcc rows_cpp_gcc; one rows-rust rows_rust; one rows-rust-before before rows-rust-before rows_rust; one rows-rust-safe-before before rows-rust-safe-before rows_rust_safe rows-rust-safe-old native; one rows-rust-safe rows_rust_safe rows-rust-safe native; one rows-rust-safe-v3 rows_rust_safe rows-rust-safe-v3 x86-64-v3
   one rows-rust-safe-unchecked rows_rust_safe rows-rust-safe-unchecked native 's/^const CHECK: bool = true/const CHECK: bool = false/'
   one rows-rust-safe-off16 rows_rust_safe rows-rust-safe-off16 native 's/align_offset(PAGE);/align_offset(PAGE) + 16;/;s/vec!.0u8; PAGE + SPAN/vec![0u8; 2 * PAGE + SPAN/'
   one austindonisan austindonisan; one tah-c tah_c; one tah-c-native tah_c_native; one tah-rust tah_rust; one tah-rust-native tah_rust_native ) &
@@ -157,8 +169,9 @@ tah_blood_native() {
 ( one davidhruby davidhruby; one beowolx beowolx; one superioone superioone; one bsayed bsayed ) &
 ( one noahfalk noahfalk ) &
 java_all &
-( one rows-zig zig; one tah-zig tah_zig; one tah-zig-native tah_zig_native ) &
-( one rows-odin odin; clang20 > "$LOG/clang20.log" 2>&1 || echo "no clang-20"; one rows-blood rows_blood
+( one rows-zig zig rows-zig ReleaseFast; one rows-zig-checked zig rows-zig-checked ReleaseSafe; one rows-zig-before before rows-zig-before zig rows-zig ReleaseFast; one tah-zig tah_zig; one tah-zig-native tah_zig_native ) &
+( one rows-odin odin; one rows-odin-checked rows_odin rows-odin-checked; one rows-odin-before before rows-odin-before rows_odin rows-odin -no-bounds-check -disable-assert; clang20 > "$LOG/clang20.log" 2>&1 || echo "no clang-20"; one rows-blood rows_blood
+  one rows-blood-safe-before before rows-blood-safe-before rows_blood_safe rows-blood-safe-old native
   one rows-blood-safe rows_blood_safe rows-blood-safe native; one rows-blood-safe-v3 rows_blood_safe rows-blood-safe-v3 x86-64-v3
   one rows-blood-safe-unchecked rows_blood_safe rows-blood-safe-unchecked native 's/^priv const CHECK: bool = true/priv const CHECK: bool = false/'
   # one way to the file only, and copied to an address 16 bytes into a page
@@ -166,6 +179,6 @@ java_all &
   one rows-blood-safe-ahead rows_blood_safe rows-blood-safe-ahead native 's/^priv const WAY: u32 = 0/priv const WAY: u32 = 2/'
   one rows-blood-safe-copied rows_blood_safe rows-blood-safe-copied native 's/^priv const WAY: u32 = 0/priv const WAY: u32 = 3/'
   one rows-blood-safe-off16 rows_blood_safe rows-blood-safe-off16 native 's/^priv const WAY: u32 = 0/priv const WAY: u32 = 3/;s/^priv const TO_PAGE: u64 = PAGE - 16/priv const TO_PAGE: u64 = 0/'
-  one rows-blood-before rows_blood_before; one tah-odin tah_odin; one tah-odin-native tah_odin_native; one tah-blood-native tah_blood_native ) &
+  one rows-blood-before before rows-blood-before blood28 "$SRC/before/blood" rows-blood-old; one tah-odin tah_odin; one tah-odin-native tah_odin_native; one tah-blood-native tah_blood_native ) &
 wait
 ls "$BIN"
